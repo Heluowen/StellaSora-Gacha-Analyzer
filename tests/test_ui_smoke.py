@@ -1,0 +1,91 @@
+"""Phase 4 UI 冒烟与交互链路测试：主窗口启动、六页切换、示例导入、主题切换与历史校对。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from stella_gacha.paths import get_app_paths
+from stella_gacha.ui.main_window import MainWindow
+from stella_gacha.ui.state import AppState
+
+
+def test_main_window_startup_navigation_and_sample_import(
+    qtbot: Any,
+    tmp_path: Path,
+) -> None:
+    paths = get_app_paths(data_dir=tmp_path / "data")
+    state = AppState(paths=paths, simulations=5_000)
+    window = MainWindow(state)
+    qtbot.addWidget(window)
+
+    # 1. 初始空态校验 & 左上角返回键已隐藏
+    assert state.current_stats.total_pulls == 0
+    assert window.dashboard_page.kpi_total.value_label.text() == "0 抽"
+    assert window.navigationInterface.panel.returnButton.isVisible() is False
+
+    # 2. 快速连续切换全部 6 大导航页无异常，且动画参数已优化为 14px 轻快微动效
+    for ani_info in window.stackedWidget.view.aniInfos:
+        assert ani_info.deltaY == 14
+    for route in ("analytics", "collector", "luck_report", "history", "settings", "dashboard"):
+        window.navigate_to(route)
+    qtbot.wait(180)
+    assert window.dashboard_page.pos().y() == 0
+
+    # 支持在设置页关闭/开启页面切换动画并持久化
+    window.settings_page.page_ani_switch.setChecked(False)
+    assert state.get_page_animation_enabled() is False
+    assert window.stackedWidget.isAnimationEnabled() is False
+    window.navigate_to("analytics")
+    assert window.stackedWidget.currentWidget() is window.analytics_page
+    window.settings_page.page_ani_switch.setChecked(True)
+    assert state.get_page_animation_enabled() is True
+    assert window.stackedWidget.isAnimationEnabled() is True
+    window.navigate_to("dashboard")
+
+    # 3. 导入内置示例档案 -> 全页面联动刷新
+    res = state.import_sample_data()
+    assert res.inserted == 40
+    assert window.dashboard_page.kpi_total.value_label.text() == "40 抽"
+    assert window.history_page.table.rowCount() == 40
+    assert len(state.list_snapshots()) == 1
+    assert window.luck_report_page.title_lbl.text() != "尚未启程的旅人"
+
+    # 4. 筛选历史记录（仅 5★）
+    window.history_page.rarity_filter.setCurrentIndex(1)
+    assert window.history_page.table.rowCount() == 4
+
+    # 5. 深浅色主题切换流畅无报错
+    state.set_theme_mode("light")
+    assert state.get_theme_mode() == "light"
+    state.set_theme_mode("dark")
+    assert state.get_theme_mode() == "dark"
+
+    # 6. 关闭释放 SQLite
+    window.close()
+
+
+def test_launch_vbs_is_ascii_crlf_and_zero_console() -> None:
+    """校验 Windows 无黑窗启动器 launch.vbs 存在、编码规范且直调 pythonw.exe。"""
+    launcher = Path(__file__).resolve().parents[1] / "launch.vbs"
+    assert launcher.exists()
+    raw = launcher.read_bytes()
+    text = raw.decode("ascii")
+    assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
+    assert "pythonw.exe" in text
+    assert "-m stella_gacha" in text
+    assert "cmd.exe" not in text.lower()
+    assert "powershell" not in text.lower()
+
+
+def test_app_ico_contains_standard_windows_resolutions() -> None:
+    """校验内置星辉图标 assets/stella_gacha.ico 包含完整多分辨率图层。"""
+    from PIL import Image
+
+    ico_path = Path(__file__).resolve().parents[1] / "assets" / "stella_gacha.ico"
+    assert ico_path.exists()
+    with Image.open(ico_path) as img:
+        sizes = img.info.get("sizes")
+        assert sizes is not None
+        for expected in ((256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (24, 24), (16, 16)):
+            assert expected in sizes

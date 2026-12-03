@@ -1,0 +1,185 @@
+{
+  "schema_version": "1.0",
+  "banners": [
+    {
+      "banner_id": "20251020_chitose_trekker",
+      "name": "旅人限时招募 · 千都世",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-10-20 00:00:00",
+      "end_at": "2025-10-28 11:59:59",
+      "rate_up_5star": ["千都世"],
+      "rate_up_4star": ["琥珀", "尘沙"]
+    },
+    {
+      "banner_id": "20251020_chitose_disc",
+      "name": "秘纹限时招募 · 潋滟故池水",
+      "pool_type": "limited_disc",
+      "start_at": "2025-10-20 00:00:00",
+      "end_at": "2025-10-28 11:59:59",
+      "rate_up_5star": ["潋滟故池水"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251028_shia_trekker",
+      "name": "旅人限时招募 · 希娅",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-10-28 12:00:00",
+      "end_at": "2025-11-11 11:59:59",
+      "rate_up_5star": ["希娅"],
+      "rate_up_4star": ["杏子", "卡西米拉"]
+    },
+    {
+      "banner_id": "20251028_shia_disc",
+      "name": "秘纹限时招募 · 波光漫游",
+      "pool_type": "limited_disc",
+      "start_at": "2025-10-28 12:00:00",
+      "end_at": "2025-11-11 11:59:59",
+      "rate_up_5star": ["波光漫游"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251111_hanahara_trekker",
+      "name": "旅人限时招募 · 花原",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-11-11 12:00:00",
+      "end_at": "2025-11-18 11:59:59",
+      "rate_up_5star": ["花原"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251111_hanahara_disc",
+      "name": "秘纹限时招募 · 白日花园",
+      "pool_type": "limited_disc",
+      "start_at": "2025-11-11 12:00:00",
+      "end_at": "2025-11-18 11:59:59",
+      "rate_up_5star": ["白日花园"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251118_fuyuka_trekker",
+      "name": "旅人限时招募 · 冬香",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-11-18 12:00:00",
+      "end_at": "2025-12-02 11:59:59",
+      "rate_up_5star": ["冬香"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251118_fuyuka_disc",
+      "name": "秘纹限时招募 · 花火",
+      "pool_type": "limited_disc",
+      "start_at": "2025-11-18 12:00:00",
+      "end_at": "2025-12-02 11:59:59",
+      "rate_up_5star": ["花火"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251202_gerie_trekker",
+      "name": "旅人限时招募 · 格芮",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-12-02 12:00:00",
+      "end_at": "2025-12-09 11:59:59",
+      "rate_up_5star": ["格芮"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251202_gerie_disc",
+      "name": "秘纹限时招募 · 迷途的朝圣者",
+      "pool_type": "limited_disc",
+      "start_at": "2025-12-02 12:00:00",
+      "end_at": "2025-12-09 11:59:59",
+      "rate_up_5star": ["迷途的朝圣者"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251209_nazuna_trekker",
+      "name": "旅人限时招募 · 夏花",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-12-09 12:00:00",
+      "end_at": "2025-12-23 11:59:59",
+      "rate_up_5star": ["夏花"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251209_nazuna_disc",
+      "name": "秘纹限时招募 · 鸣鹿",
+      "pool_type": "limited_disc",
+      "start_at": "2025-12-09 12:00:00",
+      "end_at": "2025-12-23 11:59:59",
+      "rate_up_5star": ["鸣鹿"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251223_laru_xmas_trekker",
+      "name": "旅人限时招募 · 圣夜菈露",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-12-23 12:00:00",
+      "end_at": "2025-12-30 11:59:59",
+      "rate_up_5star": ["圣夜菈露"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251223_laru_xmas_disc",
+      "name": "秘纹限时招募 · 雪夜惊喜",
+      "pool_type": "limited_disc",
+      "start_at": "2025-12-23 12:00:00",
+      "end_at": "2025-12-30 11:59:59",
+      "rate_up_5star": ["雪夜惊喜"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251230_freesia_trekker",
+      "name": "旅人限时招募 · 苍兰",
+      "pool_type": "limited_trekker",
+      "start_at": "2025-12-30 12:00:00",
+      "end_at": "2026-01-13 11:59:59",
+      "rate_up_5star": ["苍兰"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20251230_freesia_disc",
+      "name": "秘纹限时招募 · 晴之花",
+      "pool_type": "limited_disc",
+      "start_at": "2025-12-30 12:00:00",
+      "end_at": "2026-01-13 11:59:59",
+      "rate_up_5star": ["晴之花"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20260113_firenze_trekker",
+      "name": "旅人限时招募 · 翡冷翠",
+      "pool_type": "limited_trekker",
+      "start_at": "2026-01-13 12:00:00",
+      "end_at": "2026-01-27 11:59:59",
+      "rate_up_5star": ["翡冷翠"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20260113_firenze_disc",
+      "name": "秘纹限时招募 · 仙踪良梦",
+      "pool_type": "limited_disc",
+      "start_at": "2026-01-13 12:00:00",
+      "end_at": "2026-01-27 11:59:59",
+      "rate_up_5star": ["仙踪良梦"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20260127_mistique_trekker",
+      "name": "旅人限时招募 · 雾语",
+      "pool_type": "limited_trekker",
+      "start_at": "2026-01-27 12:00:00",
+      "end_at": "2026-02-03 11:59:59",
+      "rate_up_5star": ["雾语"],
+      "rate_up_4star": []
+    },
+    {
+      "banner_id": "20260127_mistique_disc",
+      "name": "秘纹限时招募 · 魔女的秋千",
+      "pool_type": "limited_disc",
+      "start_at": "2026-01-27 12:00:00",
+      "end_at": "2026-02-03 11:59:59",
+      "rate_up_5star": ["魔女的秋千"],
+      "rate_up_4star": []
+    }
+  ]
+}

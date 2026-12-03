@@ -1,0 +1,56 @@
+{
+  "info": {
+    "ssgf_version": "1.0",
+    "uid": "100086001",
+    "nickname": "星塔示例旅人",
+    "region": "cn",
+    "exported_at": "2026-01-20 20:00:00",
+    "export_app": "StellaSora-Gacha-Analyzer",
+    "export_app_version": "0.1.0"
+  },
+  "list": [
+    {"remote_id": "202510200001", "pool_type": "beginner", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 0},
+    {"remote_id": "202510200002", "pool_type": "beginner", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 1},
+    {"remote_id": "202510200003", "pool_type": "beginner", "item_name": "琥珀", "item_type": "trekker", "rarity": 4, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 2},
+    {"remote_id": "202510200004", "pool_type": "beginner", "item_name": "旧日风铃", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 3},
+    {"remote_id": "202510200005", "pool_type": "beginner", "item_name": "星塔残片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 4},
+    {"remote_id": "202510200006", "pool_type": "beginner", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 5},
+    {"remote_id": "202510200007", "pool_type": "beginner", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 6},
+    {"remote_id": "202510200008", "pool_type": "beginner", "item_name": "菜叶", "item_type": "trekker", "rarity": 5, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 7},
+    {"remote_id": "202510200009", "pool_type": "beginner", "item_name": "旧日风铃", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 8},
+    {"remote_id": "202510200010", "pool_type": "beginner", "item_name": "星塔残片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-20 12:00:00", "seq_in_batch": 9},
+
+    {"remote_id": "202510210001", "pool_type": "limited_trekker", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 0},
+    {"remote_id": "202510210002", "pool_type": "limited_trekker", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 1},
+    {"remote_id": "202510210003", "pool_type": "limited_trekker", "item_name": "尘沙", "item_type": "trekker", "rarity": 4, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 2},
+    {"remote_id": "202510210004", "pool_type": "limited_trekker", "item_name": "星塔残片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 3},
+    {"remote_id": "202510210005", "pool_type": "limited_trekker", "item_name": "旧日风铃", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 4},
+    {"remote_id": "202510210006", "pool_type": "limited_trekker", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 5},
+    {"remote_id": "202510210007", "pool_type": "limited_trekker", "item_name": "赤霞", "item_type": "trekker", "rarity": 5, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 6},
+    {"remote_id": "202510210008", "pool_type": "limited_trekker", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 7},
+    {"remote_id": "202510210009", "pool_type": "limited_trekker", "item_name": "星塔残片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 8},
+    {"remote_id": "202510210010", "pool_type": "limited_trekker", "item_name": "旧日风铃", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-21 19:30:10", "seq_in_batch": 9},
+
+    {"remote_id": "202510290001", "pool_type": "limited_trekker", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 0},
+    {"remote_id": "202510290002", "pool_type": "limited_trekker", "item_name": "杏子", "item_type": "trekker", "rarity": 4, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 1},
+    {"remote_id": "202510290003", "pool_type": "limited_trekker", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 2},
+    {"remote_id": "202510290004", "pool_type": "limited_trekker", "item_name": "旧日风铃", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 3},
+    {"remote_id": "202510290005", "pool_type": "limited_trekker", "item_name": "希娅", "item_type": "trekker", "rarity": 5, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 4},
+    {"remote_id": "202510290006", "pool_type": "limited_trekker", "item_name": "星塔残片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 5},
+    {"remote_id": "202510290007", "pool_type": "limited_trekker", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 6},
+    {"remote_id": "202510290008", "pool_type": "limited_trekker", "item_name": "卡西米拉", "item_type": "trekker", "rarity": 4, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 7},
+    {"remote_id": "202510290009", "pool_type": "limited_trekker", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 8},
+    {"remote_id": "202510290010", "pool_type": "limited_trekker", "item_name": "旧日风铃", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:05:00", "seq_in_batch": 9},
+
+    {"remote_id": "202510290101", "pool_type": "limited_disc", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 0},
+    {"remote_id": "202510290102", "pool_type": "limited_disc", "item_name": "微风协奏", "item_type": "disc", "rarity": 4, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 1},
+    {"remote_id": "202510290103", "pool_type": "limited_disc", "item_name": "波光漫游", "item_type": "disc", "rarity": 5, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 2},
+    {"remote_id": "202510290104", "pool_type": "limited_disc", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 3},
+    {"remote_id": "202510290105", "pool_type": "limited_disc", "item_name": "星塔残片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 4},
+    {"remote_id": "202510290106", "pool_type": "limited_disc", "item_name": "旧日风铃", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 5},
+    {"remote_id": "202510290107", "pool_type": "limited_disc", "item_name": "星尘碎片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 6},
+    {"remote_id": "202510290108", "pool_type": "limited_disc", "item_name": "暮光音符", "item_type": "disc", "rarity": 4, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 7},
+    {"remote_id": "202510290109", "pool_type": "limited_disc", "item_name": "旅人徽章", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 8},
+    {"remote_id": "202510290110", "pool_type": "limited_disc", "item_name": "星塔残片", "item_type": "disc", "rarity": 3, "pulled_at": "2025-10-29 21:10:00", "seq_in_batch": 9}
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "schema_version": "1.0",
+  "game_version_note": "星塔旅人公测默认规则（支持在软件设置页自定义）",
+  "pull_cost": {
+    "currency_name": "青辉石",
+    "per_pull": 150
+  },
+  "pools": {
+    "limited_trekker": {
+      "display_name": "旅人限时招募",
+      "item_category": "trekker",
+      "rates": {
+        "5": 0.02,
+        "4": 0.08,
+        "3": 0.90
+      },
+      "rate_up_share_5star": 0.50,
+      "hard_pity": 160,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "rate_up_5star",
+      "spark_threshold": 120,
+      "spark_carries_over": false,
+      "spark_resets_hard_pity": false,
+      "soft_pity_start": null,
+      "four_star_guarantee": 10
+    },
+    "limited_disc": {
+      "display_name": "秘纹限时招募",
+      "item_category": "disc",
+      "rates": {
+        "5": 0.02,
+        "4": 0.08,
+        "3": 0.90
+      },
+      "rate_up_share_5star": 0.75,
+      "hard_pity": 120,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "rate_up_5star",
+      "spark_threshold": null,
+      "spark_carries_over": false,
+      "spark_resets_hard_pity": false,
+      "soft_pity_start": null,
+      "four_star_guarantee": 10
+    },
+    "standard_trekker": {
+      "display_name": "常驻旅人招募",
+      "item_category": "trekker",
+      "rates": {
+        "5": 0.02,
+        "4": 0.08,
+        "3": 0.90
+      },
+      "rate_up_share_5star": null,
+      "hard_pity": 160,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "any_5star",
+      "spark_threshold": null,
+      "spark_carries_over": false,
+      "spark_resets_hard_pity": false,
+      "soft_pity_start": null,
+      "four_star_guarantee": 10
+    },
+    "standard_disc": {
+      "display_name": "常驻秘纹招募",
+      "item_category": "disc",
+      "rates": {
+        "5": 0.02,
+        "4": 0.08,
+        "3": 0.90
+      },
+      "rate_up_share_5star": null,
+      "hard_pity": 120,
+      "hard_pity_carries_over": true,
+      "hard_pity_resets_on": "any_5star",
+      "spark_threshold": null,
+      "spark_carries_over": false,
+      "spark_resets_hard_pity": false,
+      "soft_pity_start": null,
+      "four_star_guarantee": 10
+    },
+    "beginner": {
+      "display_name": "新手启程招募",
+      "item_category": "trekker",
+      "rates": {
+        "5": 0.02,
+        "4": 0.08,
+        "3": 0.90
+      },
+      "rate_up_share_5star": null,
+      "hard_pity": 30,
+      "max_pulls": 30,
+      "hard_pity_carries_over": false,
+      "hard_pity_resets_on": "any_5star",
+      "spark_threshold": null,
+      "spark_carries_over": false,
+      "spark_resets_hard_pity": false,
+      "soft_pity_start": null,
+      "four_star_guarantee": 10
+    }
+  }
+}
