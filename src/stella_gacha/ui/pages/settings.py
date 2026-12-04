@@ -30,7 +30,8 @@ from qfluentwidgets import (
 )
 
 from stella_gacha import __version__
-from stella_gacha.collectors.file_io import export_csv, export_ssgf_json
+from stella_gacha.analytics.item_icons import import_icon_pack_zip
+from stella_gacha.collectors.file_io import export_csv, export_ssgf_json, import_ssgf_json
 from stella_gacha.collectors.window_capture import relaunch_current_process
 from stella_gacha.config_loader import deep_merge_dict
 from stella_gacha.models.schema import PoolType, Region
@@ -41,6 +42,7 @@ from stella_gacha.ui.scaling import (
     get_startup_ui_scale,
 )
 from stella_gacha.ui.state import AppState
+from stella_gacha.ui.widgets.item_avatar import clear_qt_avatar_cache
 
 
 class SettingsInterface(ScrollArea):
@@ -158,13 +160,20 @@ class SettingsInterface(ScrollArea):
         al.addLayout(cur_row)
         root.addWidget(acct_card)
 
-        # 3. 本地数据导出与备份卡片
+        # 3. 本地数据导入/导出、备份恢复与角色/秘纹图标包管理卡片
         data_card = CardWidget(container)
-        dl = QHBoxLayout(data_card)
-        dl.setContentsMargins(20, 14, 20, 14)
+        d_outer = QVBoxLayout(data_card)
+        d_outer.setContentsMargins(20, 14, 20, 14)
+        d_outer.setSpacing(10)
+
+        dl = QHBoxLayout()
         dl.setSpacing(10)
         dl.addWidget(SubtitleLabel("数据", data_card))
         dl.addStretch(1)
+
+        self.import_json_btn = PushButton(FluentIcon.DOWNLOAD, "导入 JSON", data_card)
+        self.import_json_btn.clicked.connect(self._on_import_ssgf)
+        dl.addWidget(self.import_json_btn)
 
         export_json_btn = PushButton(FluentIcon.SAVE, "导出 JSON", data_card)
         export_json_btn.clicked.connect(self._on_export_ssgf)
@@ -174,15 +183,48 @@ class SettingsInterface(ScrollArea):
         export_csv_btn.clicked.connect(self._on_export_csv)
         dl.addWidget(export_csv_btn)
 
-        backup_btn = PushButton(FluentIcon.DOCUMENT, "备份数据库", data_card)
-        backup_btn.clicked.connect(self._on_backup_db)
-        dl.addWidget(backup_btn)
-
         open_data_btn = PushButton(FluentIcon.FOLDER, "数据目录", data_card)
         open_data_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.state.paths.data_dir)))
         )
         dl.addWidget(open_data_btn)
+        d_outer.addLayout(dl)
+
+        backup_row = QHBoxLayout()
+        backup_row.setSpacing(10)
+        backup_tip = CaptionLabel(
+            "SQLite 在线热备份与安全恢复（恢复前自动保存一份防误覆盖副本至 exports 目录）",
+            data_card,
+        )
+        backup_row.addWidget(backup_tip)
+        backup_row.addStretch(1)
+
+        backup_btn = PushButton(FluentIcon.DOCUMENT, "备份数据库", data_card)
+        backup_btn.clicked.connect(self._on_backup_db)
+        backup_row.addWidget(backup_btn)
+
+        self.restore_db_btn = PushButton(FluentIcon.HISTORY, "恢复备份", data_card)
+        self.restore_db_btn.clicked.connect(self._on_restore_db)
+        backup_row.addWidget(self.restore_db_btn)
+        d_outer.addLayout(backup_row)
+
+        icon_row = QHBoxLayout()
+        icon_row.setSpacing(10)
+        icon_tip = CaptionLabel(
+            "内置全量旅人与秘纹头像，可导入 .zip 图标包或放入自定义图片覆盖（纯本地生效）",
+            data_card,
+        )
+        icon_row.addWidget(icon_tip)
+        icon_row.addStretch(1)
+
+        import_icons_btn = PushButton(FluentIcon.PHOTO, "导入图标包", data_card)
+        import_icons_btn.clicked.connect(self._on_import_icon_pack)
+        icon_row.addWidget(import_icons_btn)
+
+        open_icons_btn = PushButton(FluentIcon.FOLDER, "图标目录", data_card)
+        open_icons_btn.clicked.connect(self._on_open_icons_dir)
+        icon_row.addWidget(open_icons_btn)
+        d_outer.addLayout(icon_row)
         root.addWidget(data_card)
 
         # 4. 卡池规则参数编辑
@@ -418,6 +460,39 @@ class SettingsInterface(ScrollArea):
         if isinstance(mode, str):
             self.state.set_theme_mode(mode)
 
+    def _on_import_ssgf(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入 SSGF JSON 抽卡档案",
+            str(self.state.paths.exports_dir),
+            "JSON 存档 (*.json)",
+        )
+        if not selected:
+            return
+        try:
+            payload = import_ssgf_json(selected)
+            res = self.state.persist_payload(payload, use_current_account=False)
+            InfoBar.success(
+                title="JSON 存档导入成功",
+                content=html_escape(
+                    f"账号 {res.account.nickname} · 新增 {res.inserted} 条 · "
+                    f"跳过重复 {res.skipped_duplicates} 条"
+                ),
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3500,
+                parent=self.window(),
+            )
+        except Exception as exc:
+            InfoBar.error(
+                title="导入失败",
+                content=html_escape(str(exc)),
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4200,
+                parent=self.window(),
+            )
+
     def _on_export_ssgf(self) -> None:
         acc = self.state.current_account
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -513,6 +588,89 @@ class SettingsInterface(ScrollArea):
                 duration=4000,
                 parent=self.window(),
             )
+
+    def _on_restore_db(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择数据库备份文件",
+            str(self.state.paths.exports_dir),
+            "SQLite 数据库 (*.db)",
+        )
+        if not selected:
+            return
+        confirm = MessageBox(
+            "恢复数据库备份",
+            "将使用所选备份覆盖当前本地抽卡数据库，并自动保留一份恢复前的安全备份。是否继续？",
+            self.window(),
+        )
+        if not confirm.exec():
+            return
+        try:
+            safety_name = self.state.restore_database(selected)
+            tip = f"已留存安全副本 {safety_name}" if safety_name else "数据已刷新"
+            InfoBar.success(
+                title="数据库恢复成功",
+                content=html_escape(tip),
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+                parent=self.window(),
+            )
+        except Exception as exc:
+            InfoBar.error(
+                title="恢复失败",
+                content=html_escape(str(exc)),
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self.window(),
+            )
+
+    def _on_import_icon_pack(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "导入旅人/秘纹图标包",
+            str(self.state.paths.data_dir),
+            "图标压缩包 (*.zip)",
+        )
+        if not selected:
+            return
+        try:
+            count = import_icon_pack_zip(selected, self.state.paths.user_icons_dir)
+            clear_qt_avatar_cache()
+            self.state.data_changed.emit()
+            if count > 0:
+                InfoBar.success(
+                    title="图标包已导入",
+                    content=f"已加载 {count} 张自定义头像并即时刷新",
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=3200,
+                    parent=self.window(),
+                )
+            else:
+                InfoBar.warning(
+                    title="未发现有效图标",
+                    content="压缩包内未包含 16–1024px 的 PNG/WebP/JPG 图标文件",
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=3500,
+                    parent=self.window(),
+                )
+        except Exception as exc:
+            InfoBar.error(
+                title="导入失败",
+                content=html_escape(str(exc)),
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000,
+                parent=self.window(),
+            )
+
+    def _on_open_icons_dir(self) -> None:
+        icons_dir = self.state.paths.user_icons_dir
+        icons_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(icons_dir)))
 
     def _on_save_rules(self) -> None:
         p5 = round(self.spin_5_rate.value() / 100.0, 6)

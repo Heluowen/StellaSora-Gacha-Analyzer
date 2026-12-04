@@ -312,6 +312,36 @@ def test_ocr_text_helpers_and_safe_fuzzy_correction() -> None:
         "星铃", item_type=ItemType.TREKKER, rarity=5, score=0.99, config=config
     )
     assert new_char == "星铃" and changed_new is False
+    new_char2, changed_new2 = fuzzy_correct_item_name(
+        "夏风", item_type=ItemType.TREKKER, rarity=5, score=0.99, config=config
+    )
+    assert new_char2 == "夏风" and changed_new2 is False
+
+    # OOV 缺字（嘭/菈/♥）+ CTC 叠字吞并 + 装饰符号变异 + 高置信度视觉形近字纠错
+    oov_cases = [
+        ("★~膨少女~★", ItemType.DISC, 4, 0.96, "★~嘭嘭少女~★"),
+        ("★~膨膨少女~★", ItemType.DISC, 4, 0.97, "★~嘭嘭少女~★"),
+        ("*～膨少女～*", ItemType.DISC, 4, 0.92, "★~嘭嘭少女~★"),
+        ("膨少女", ItemType.DISC, 4, 0.90, "★~嘭嘭少女~★"),
+        ("苔露", ItemType.TREKKER, 4, 0.93, "菈露"),
+        ("拉露(圣夜)", ItemType.TREKKER, 5, 0.94, "圣夜菈露"),
+        ("清扫时间DAYO", ItemType.DISC, 4, 0.98, "清扫时间DA♥YO"),
+        ("清扫时间DADYO", ItemType.DISC, 4, 0.97, "清扫时间DA♥YO"),
+        ("真相梦工厂", ItemType.DISC, 5, 0.99, "真相☆梦工厂"),
+        ("空白”的序章", ItemType.DISC, 5, 0.94, "“空白”的序章"),
+        ("尘沙(源初）", ItemType.TREKKER, 5, 0.91, "尘沙（源初）"),
+        ("希翼", ItemType.DISC, 3, 0.98, "希冀"),
+        ("罗惟春染岁朝新", ItemType.DISC, 5, 0.92, "罗帷春染岁朝新"),
+    ]
+    for raw, itype, rar, sc, expected in oov_cases:
+        got, changed = fuzzy_correct_item_name(
+            raw, item_type=itype, rarity=rar, score=sc, config=config
+        )
+        assert got == expected and changed is True
+
+    # ConfigBundle.find_item 全半角标点兼容 & 时间戳 O/l 误识容错
+    assert config.find_item("尘沙(源初）") is not None
+    assert parse_ocr_timestamp("2026/l0/25 O2；16") == "2026-10-25 02:16:00"
 
 
 def test_ocr_auto_paginate_and_incremental_early_stop() -> None:
@@ -609,7 +639,7 @@ def test_collector_ui_ocr_controls_and_history_label(
 
     window.navigate_to("history")
     assert window.history_page.table.rowCount() == 2
-    source_cell = window.history_page.table.item(0, 6)
+    source_cell = window.history_page.table.item(0, 7)
     assert source_cell is not None and source_cell.text() == "画面识别"
 
     window.close()

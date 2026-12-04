@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
 
+from stella_gacha.analytics.item_icons import get_default_item_icon_registry
 from stella_gacha.analytics.luck_engine import LuckEngine, LuckReport
 from stella_gacha.analytics.stats import AccountStats, StatsEngine
 from stella_gacha.collectors.base import CollectedPayload, SyncPersistResult
@@ -22,6 +23,7 @@ from stella_gacha.models.schema import (
 )
 from stella_gacha.paths import AppPaths, get_app_paths
 from stella_gacha.ui.scaling import DEFAULT_UI_SCALE, clamp_ui_scale
+from stella_gacha.ui.widgets.item_avatar import clear_qt_avatar_cache
 
 
 class AppState(QObject):
@@ -47,6 +49,8 @@ class AppState(QObject):
         self.paths.ensure_user_dirs()
         self.config_loader = ConfigLoader(self.paths)
         self.config: ConfigBundle = self.config_loader.load()
+        get_default_item_icon_registry(config=self.config, paths=self.paths, force_refresh=True)
+        clear_qt_avatar_cache()
         self.db = Database(self.paths.db_path)
         self.simulations = simulations
 
@@ -210,8 +214,20 @@ class AppState(QObject):
         payload = import_ssgf_json(sample_path)
         return self.persist_payload(payload, use_current_account=False)
 
+    def restore_database(self, backup_path: str) -> str | None:
+        """从本地备份恢复 SQLite 数据库，自动保存恢复前安全副本并刷新全界面状态。"""
+        safety = self.db.restore_from(backup_path, safety_backup_dir=self.paths.exports_dir)
+        self._current_account_id = None
+        self._bootstrap_account()
+        self._recompute_cache()
+        self.accounts_changed.emit()
+        self.data_changed.emit()
+        return safety.name if safety is not None else None
+
     def reload_config(self) -> None:
         self.config = self.config_loader.load()
+        get_default_item_icon_registry(config=self.config, paths=self.paths, force_refresh=True)
+        clear_qt_avatar_cache()
         self._recompute_cache()
         self.config_changed.emit()
         self.data_changed.emit()

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFileDialog, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
@@ -25,12 +25,14 @@ from qfluentwidgets import (
     PushButton,
     ScrollArea,
     SpinBox,
+    StrongBodyLabel,
     SubtitleLabel,
     SwitchButton,
     TitleLabel,
 )
 
 from stella_gacha.collectors.base import CollectedPayload, SyncProgress
+from stella_gacha.collectors.file_io import import_ssgf_json
 from stella_gacha.collectors.ocr_collector import ExistingRecordBrief, mask_uid_for_log
 from stella_gacha.collectors.window_capture import (
     Win32WindowController,
@@ -39,6 +41,7 @@ from stella_gacha.collectors.window_capture import (
 )
 from stella_gacha.models.schema import PoolType, RecordFilter
 from stella_gacha.ui.state import AppState
+from stella_gacha.ui.widgets.kpi_card import BadgeLabel
 from stella_gacha.ui.workers import OcrSyncWorker
 
 SUPPORTED_SCREENSHOT_EXTENSIONS: frozenset[str] = frozenset(
@@ -160,13 +163,118 @@ class CollectorInterface(ScrollArea):
         o_btns.addStretch(1)
         o_layout.addLayout(o_btns)
 
-        self.ocr_status_lbl = CaptionLabel("就绪 · 支持直接拖入游戏截图", ocr_card)
+        self.ocr_status_lbl = CaptionLabel(
+            "就绪 · 支持直接拖入游戏截图或 SSGF JSON 存档", ocr_card
+        )
         self.ocr_status_lbl.setWordWrap(True)
         self.ocr_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
         o_layout.addWidget(self.ocr_status_lbl)
         root.addWidget(ocr_card)
 
-        # 卡片 2：实时采集日志
+        # 卡片 2：视觉采集分步使用指导（默认展开，支持一键折叠）
+        guide_card = CardWidget(container)
+        g_layout = QVBoxLayout(guide_card)
+        g_layout.setContentsMargins(20, 14, 20, 14)
+        g_layout.setSpacing(10)
+
+        g_head = QHBoxLayout()
+        g_head.setSpacing(10)
+        g_head.addWidget(SubtitleLabel("使用指导", guide_card))
+        guide_badge = BadgeLabel(
+            "纯离线画面识别 · 不读写游戏内存",
+            bg_rgba="rgba(139,92,246,34)",
+            fg_hex="#A78BFA",
+            border_rgba="rgba(139,92,246,115)",
+            parent=guide_card,
+        )
+        g_head.addWidget(guide_badge)
+        g_head.addStretch(1)
+        self.guide_toggle_btn = PushButton(FluentIcon.UP, "收起指导", guide_card)
+        self.guide_toggle_btn.clicked.connect(self._on_toggle_guide)
+        g_head.addWidget(self.guide_toggle_btn)
+        g_layout.addLayout(g_head)
+
+        self.guide_body = QWidget(guide_card)
+        gb_layout = QVBoxLayout(self.guide_body)
+        gb_layout.setContentsMargins(0, 2, 0, 2)
+        gb_layout.setSpacing(10)
+
+        steps_grid = QGridLayout()
+        steps_grid.setHorizontalSpacing(14)
+        steps_grid.setVerticalSpacing(10)
+        steps_grid.setColumnStretch(0, 1)
+        steps_grid.setColumnStretch(1, 1)
+
+        guide_steps: tuple[tuple[str, str, str], ...] = (
+            (
+                "01",
+                "打开游戏「招募记录」弹窗",
+                "进入《星塔旅人》→「招募」→ 点击右上角「招募记录」并停留在第 1 页；"
+                "保持游戏窗口可见、勿最小化或遮挡（支持任意常见分辨率）。",
+            ),
+            (
+                "02",
+                "选择采集模式（推荐手动监听）",
+                "「手动翻页监听」免管理员：启动后切回游戏自己点下一页，程序自动抓拍去重，"
+                "翻完按 Esc 或点「完成入库」；「自动翻页」需窗口同权限，"
+                "若游戏为管理员运行请先点「管理员重启」。",
+            ),
+            (
+                "03",
+                "灵活调整参数与离线补扫",
+                "卡池默认选「自动识别」；网络加载慢导致漏页时可将「间隔」调大至 0.48s/0.80s；"
+                "日常更新保持「增量早停」开启，补扫更早历史页时请先关闭。也可直接拖入多张截图批量识别。",
+            ),
+            (
+                "04",
+                "自动去重入库与异常校对",
+                "采集结束后按账号 UID 自动去重写入本地 SQLite 并联动刷新统计与战报；"
+                "若偶发个别错字或分池偏差，可在「历史记录」页多选勾选后批量修改或删除。",
+            ),
+        )
+        for idx, (num_txt, title_txt, desc_txt) in enumerate(guide_steps):
+            step_box = QWidget(self.guide_body)
+            step_box.setObjectName("collectorGuideStep")
+            step_box.setStyleSheet(
+                "QWidget#collectorGuideStep {"
+                "  background-color: rgba(139, 92, 246, 16);"
+                "  border: 1px solid rgba(139, 92, 246, 56);"
+                "  border-radius: 10px;"
+                "}"
+            )
+            sb = QVBoxLayout(step_box)
+            sb.setContentsMargins(12, 10, 12, 10)
+            sb.setSpacing(4)
+
+            sh = QHBoxLayout()
+            sh.setSpacing(8)
+            sh.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+            num_badge = BadgeLabel(
+                num_txt,
+                bg_rgba="rgba(139,92,246,48)",
+                fg_hex="#A78BFA",
+                border_rgba="rgba(139,92,246,135)",
+                parent=step_box,
+            )
+            sh.addWidget(num_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+            t_lbl = StrongBodyLabel(title_txt, step_box)
+            t_lbl.setWordWrap(True)
+            sh.addWidget(t_lbl, stretch=1)
+            sb.addLayout(sh)
+
+            d_lbl = CaptionLabel(desc_txt, step_box)
+            d_lbl.setWordWrap(True)
+            d_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            sb.addWidget(d_lbl)
+            sb.addStretch(1)
+
+            steps_grid.addWidget(step_box, idx // 2, idx % 2)
+
+        gb_layout.addLayout(steps_grid)
+        g_layout.addWidget(self.guide_body)
+        root.addWidget(guide_card)
+
+        # 卡片 3：实时采集日志
         log_card = CardWidget(container)
         l_layout = QVBoxLayout(log_card)
         l_layout.setContentsMargins(20, 14, 20, 16)
@@ -174,7 +282,7 @@ class CollectorInterface(ScrollArea):
 
         self.log_view = PlainTextEdit(log_card)
         self.log_view.setReadOnly(True)
-        self.log_view.setMinimumHeight(260)
+        self.log_view.setMinimumHeight(220)
         self.log_view.setPlaceholderText("等待采集…")
 
         l_head = QHBoxLayout()
@@ -192,6 +300,12 @@ class CollectorInterface(ScrollArea):
         l_layout.addWidget(self.log_view)
         root.addWidget(log_card, stretch=1)
 
+    def _on_toggle_guide(self) -> None:
+        expanded = self.guide_body.isHidden()
+        self.guide_body.setVisible(expanded)
+        self.guide_toggle_btn.setIcon(FluentIcon.UP if expanded else FluentIcon.DOWN)
+        self.guide_toggle_btn.setText("收起指导" if expanded else "展开指导")
+
     # -------------------------------------------------------------------------
     # 拖放游戏截图支持
     # -------------------------------------------------------------------------
@@ -205,7 +319,10 @@ class CollectorInterface(ScrollArea):
                     if (
                         not path.is_symlink()
                         and path.is_file()
-                        and path.suffix.lower() in SUPPORTED_SCREENSHOT_EXTENSIONS
+                        and (
+                            path.suffix.lower() in SUPPORTED_SCREENSHOT_EXTENSIONS
+                            or path.suffix.lower() == ".json"
+                        )
                     ):
                         event.acceptProposedAction()
                         return
@@ -217,20 +334,60 @@ class CollectorInterface(ScrollArea):
             event.ignore()
             return
         img_files: list[Path] = []
+        json_files: list[Path] = []
         for url in mime.urls():
             if url.isLocalFile():
                 path = Path(url.toLocalFile())
-                if (
-                    not path.is_symlink()
-                    and path.is_file()
-                    and path.suffix.lower() in SUPPORTED_SCREENSHOT_EXTENSIONS
-                ):
-                    img_files.append(path)
+                if not path.is_symlink() and path.is_file():
+                    suffix = path.suffix.lower()
+                    if suffix in SUPPORTED_SCREENSHOT_EXTENSIONS:
+                        img_files.append(path)
+                    elif suffix == ".json":
+                        json_files.append(path)
+        if json_files:
+            event.acceptProposedAction()
+            self._import_dropped_json_files(json_files)
+            return
         if img_files:
             event.acceptProposedAction()
             self._start_ocr_worker(mode="ocr_files", image_paths=img_files)
             return
         event.ignore()
+
+    def _import_dropped_json_files(self, json_files: Sequence[Path]) -> None:
+        total_inserted = 0
+        total_skipped = 0
+        for path in json_files:
+            try:
+                payload = import_ssgf_json(path)
+                res = self.state.persist_payload(payload, use_current_account=False)
+                total_inserted += res.inserted
+                total_skipped += res.skipped_duplicates
+                self._append_log(
+                    f"已导入 JSON 存档 {path.name}："
+                    f"新增 {res.inserted} 条，跳过 {res.skipped_duplicates} 条"
+                )
+            except Exception as exc:
+                self._append_log(f"导入 {path.name} 失败：{exc}")
+                InfoBar.error(
+                    title="JSON 导入失败",
+                    content=html_escape(f"{path.name}: {exc}"),
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=4000,
+                    parent=self.window(),
+                )
+                return
+        summary = f"JSON 导入完成 · 新增 {total_inserted} 条 · 跳过重复 {total_skipped} 条"
+        self.ocr_status_lbl.setText(summary)
+        InfoBar.success(
+            title="JSON 存档导入成功",
+            content=html_escape(f"新增 {total_inserted} 条 · 跳过 {total_skipped} 条"),
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=3200,
+            parent=self.window(),
+        )
 
     # -------------------------------------------------------------------------
     # 线程生命周期与状态切换

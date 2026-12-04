@@ -36,6 +36,7 @@ from stella_gacha.ui.widgets.starlight_art import (
     ShareCardPreviewDialog,
     StarlightCrestWidget,
     StarlightHeroBanner,
+    copy_pil_image_to_clipboard,
 )
 
 
@@ -77,6 +78,11 @@ class LuckReportInterface(ScrollArea):
         self.preview_png_btn = PushButton(FluentIcon.VIEW, "预览", container)
         self.preview_png_btn.clicked.connect(self._on_preview_png)
         head.addWidget(self.preview_png_btn)
+
+        self.copy_png_btn = PushButton(FluentIcon.COPY, "复制战报", container)
+        self.copy_png_btn.setToolTip("直接将高清战报图复制到剪贴板，Ctrl+V 即可发送")
+        self.copy_png_btn.clicked.connect(self._on_copy_png)
+        head.addWidget(self.copy_png_btn)
 
         self.export_png_btn = PrimaryPushButton(FluentIcon.PHOTO, "导出战报", container)
         self.export_png_btn.clicked.connect(self._on_export_png)
@@ -292,6 +298,32 @@ class LuckReportInterface(ScrollArea):
         )
         if dlg.exec():
             self._on_export_png(pre_rendered=dlg.rendered_image)
+
+    def _on_copy_png(self) -> None:
+        try:
+            img = ShareCardRenderer().render(
+                self.state.current_report,
+                account=self.state.current_account,
+                hide_uid=self.state.get_hide_uid(),
+            )
+            if copy_pil_image_to_clipboard(img):
+                InfoBar.success(
+                    title="战报已复制",
+                    content="可直接 Ctrl+V 粘贴到聊天窗口",
+                    isClosable=True,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    duration=2800,
+                    parent=self.window(),
+                )
+        except Exception as exc:
+            InfoBar.error(
+                title="复制失败",
+                content=html_escape(str(exc)),
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3500,
+                parent=self.window(),
+            )
 
     def _on_export_png(
         self, _checked: bool = False, *, pre_rendered: Image.Image | None = None

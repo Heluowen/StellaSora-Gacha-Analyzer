@@ -20,6 +20,7 @@ from stella_gacha.ui.state import AppState
 from stella_gacha.ui.widgets.charts import FluentChartCanvas
 from stella_gacha.ui.widgets.kpi_card import KpiMetricCard
 from stella_gacha.ui.widgets.pull_bar import FiveStarTimelineWidget
+from stella_gacha.ui.widgets.roster_planner import FiveStarRosterWallWidget, PullPlannerCard
 
 POOL_ORDER: list[PoolType] = [
     PoolType.LIMITED_TREKKER,
@@ -85,6 +86,10 @@ class AnalyticsInterface(ScrollArea):
             kpi_row.addWidget(card, stretch=1)
         root.addLayout(kpi_row)
 
+        # 离线抽数与保底/井规划器
+        self.planner_card = PullPlannerCard(container)
+        root.addWidget(self.planner_card)
+
         chart_row = QHBoxLayout()
         chart_row.setSpacing(14)
 
@@ -102,6 +107,22 @@ class AnalyticsInterface(ScrollArea):
         b_layout.addWidget(self.bar_chart)
         chart_row.addWidget(bar_card, stretch=6)
         root.addLayout(chart_row)
+
+        # 五星持有汇总墙（头像 + 抽取次数 + 均抽）
+        roster_card = CardWidget(container)
+        ro_layout = QVBoxLayout(roster_card)
+        ro_layout.setContentsMargins(18, 14, 18, 14)
+        ro_layout.setSpacing(10)
+        ro_head = QHBoxLayout()
+        ro_head.addWidget(SubtitleLabel("五星持有汇总", roster_card))
+        ro_head.addStretch(1)
+        self.roster_summary_lbl = CaptionLabel("按获取次数排序 · 悬停查看历次抽数", roster_card)
+        ro_head.addWidget(self.roster_summary_lbl)
+        ro_layout.addLayout(ro_head)
+
+        self.roster_wall = FiveStarRosterWallWidget(roster_card)
+        ro_layout.addWidget(self.roster_wall)
+        root.addWidget(roster_card)
 
         seq_card = CardWidget(container)
         s_layout = QVBoxLayout(seq_card)
@@ -170,10 +191,25 @@ class AnalyticsInterface(ScrollArea):
                 f"四星 {ps.four_star_rate * 100:.2f}%",
             )
 
+        self.planner_card.set_context(
+            pool_stats=ps,
+            rule=rule,
+            per_pull=self.state.config.rules.pull_cost.per_pull,
+            currency_name=stats.currency_name,
+        )
+
         self.donut_chart.draw_rarity_donut(
             ps.five_star_count, ps.four_star_count, ps.three_star_count
         )
         self.bar_chart.draw_pity_bar_chart(ps.five_star_history, expected_pulls=exp_t)
+
+        self.roster_wall.set_pulls(ps.five_star_history)
+        unique_cnt = len({p.item_name for p in ps.five_star_history})
+        self.roster_summary_lbl.setText(
+            f"共 {unique_cnt} 种 · {ps.five_star_count} 次 · 悬停查看历次抽数"
+            if ps.five_star_count > 0
+            else "按获取次数排序 · 悬停查看历次抽数"
+        )
 
         limits = {pt: pool.hard_pity_limit for pt, pool in stats.pools.items()}
         self.timeline.set_pulls(ps.five_star_history, hard_pity_limits=limits, max_rows=None)

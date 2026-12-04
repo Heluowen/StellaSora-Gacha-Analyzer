@@ -350,6 +350,7 @@ class RecordFilter(BaseModel):
     pool_type: PoolType | None = None
     rarity: int | None = Field(default=None, ge=3, le=5)
     item_type: ItemType | None = None
+    source: RecordSource | None = None
     keyword: str | None = None
     limit: int | None = Field(default=None, gt=0)
     offset: int = Field(default=0, ge=0)

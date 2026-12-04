@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, CaptionLabel, StrongBodyLabel
 
 from stella_gacha.analytics.stats import FiveStarPull
 from stella_gacha.models.schema import PoolType
+from stella_gacha.ui.widgets.item_avatar import get_item_avatar_pixmap
 from stella_gacha.ui.widgets.kpi_card import BadgeLabel
 
 POOL_TAG_STYLES: dict[PoolType, tuple[str, str, str, str]] = {
@@ -116,6 +117,7 @@ class FiveStarTimelineWidget(QWidget):
         visible = ordered[:max_rows] if max_rows is not None else ordered
         bar_h = max(10, round(14 * r))
         bar_r = max(5, bar_h // 2)
+        avatar_sz = max(24, round(32 * r))
         body_px = max(10, round(14 * r))
         cap_px = max(9, round(12 * r))
 
@@ -135,8 +137,34 @@ class FiveStarTimelineWidget(QWidget):
                 """
             )
             row = QHBoxLayout(row_widget)
-            row.setContentsMargins(round(10 * r), round(6 * r), round(12 * r), round(6 * r))
+            row.setContentsMargins(round(10 * r), round(5 * r), round(12 * r), round(5 * r))
             row.setSpacing(round(10 * r))
+
+            avatar_lbl = QLabel(row_widget)
+            avatar_lbl.setProperty("_stella_skip_auto_scale", True)
+            avatar_lbl.setFixedSize(avatar_sz, avatar_sz)
+            avatar_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            avatar_lbl.setToolTip(item.item_name)
+            avatar_lbl.setPixmap(
+                get_item_avatar_pixmap(
+                    item.item_name,
+                    size=avatar_sz,
+                    item_type=item.item_type,
+                    rarity=5,
+                    is_rate_up=item.is_rate_up,
+                    triggered_hard_pity=item.triggered_hard_pity,
+                )
+            )
+            row.addWidget(avatar_lbl)
+
+            name_lbl = StrongBodyLabel(item.item_name, row_widget)
+            name_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            name_lbl.setToolTip(item.item_name)
+            nf = name_lbl.font()
+            nf.setPixelSize(body_px)
+            name_lbl.setFont(nf)
+            name_lbl.setFixedWidth(round(122 * r))
+            row.addWidget(name_lbl)
 
             ptxt, pbg, pfg, pbd = POOL_TAG_STYLES[item.pool_type]
             pool_badge = BadgeLabel(
@@ -145,14 +173,6 @@ class FiveStarTimelineWidget(QWidget):
             pool_badge.apply_scale(r)
             pool_badge.setFixedWidth(round(78 * r))
             row.addWidget(pool_badge)
-
-            name_lbl = StrongBodyLabel(item.item_name, row_widget)
-            name_lbl.setTextFormat(Qt.TextFormat.PlainText)
-            nf = name_lbl.font()
-            nf.setPixelSize(body_px)
-            name_lbl.setFont(nf)
-            name_lbl.setFixedWidth(round(118 * r))
-            row.addWidget(name_lbl)
 
             if item.triggered_hard_pity:
                 status = BadgeLabel(

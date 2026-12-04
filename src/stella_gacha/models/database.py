@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +27,7 @@ from stella_gacha.models.schema import (
     RecordSource,
     Region,
     compute_record_hash,
+    validate_timestamp_str,
 )
 from stella_gacha.paths import is_unc_or_device_path, restrict_path_to_current_user
 
@@ -353,6 +354,9 @@ class Database:
         if query.item_type is not None:
             clauses.append("item_type = ?")
             params.append(query.item_type.value)
+        if query.source is not None:
+            clauses.append("source = ?")
+            params.append(query.source.value)
         if query.keyword:
             escaped_kw = (
                 query.keyword.strip()
@@ -390,6 +394,9 @@ class Database:
         if query.item_type is not None:
             clauses.append("item_type = ?")
             params.append(query.item_type.value)
+        if query.source is not None:
+            clauses.append("source = ?")
+            params.append(query.source.value)
         if query.keyword:
             escaped_kw = (
                 query.keyword.strip()
@@ -478,6 +485,7 @@ class Database:
         banner_id: str | None = None,
         update_banner_id: bool = False,
         pool_type: PoolType | None = None,
+        pulled_at: str | None = None,
     ) -> GachaRecord | None:
         """修正单条历史抽卡记录并同步刷新确定性指纹。"""
         with self._lock:
@@ -495,11 +503,16 @@ class Database:
             new_pool_type = pool_type if pool_type is not None else existing.pool_type
             new_is_rate_up = is_rate_up if update_is_rate_up else existing.is_rate_up
             new_banner_id = banner_id if update_banner_id else existing.banner_id
+            new_pulled_at = (
+                validate_timestamp_str(pulled_at.strip())
+                if pulled_at is not None
+                else existing.pulled_at
+            )
 
             new_hash = compute_record_hash(
                 account_id=existing.account_id,
                 pool_type=new_pool_type,
-                pulled_at=existing.pulled_at,
+                pulled_at=new_pulled_at,
                 seq_in_batch=existing.seq_in_batch,
                 item_name=new_item_name,
                 rarity=new_rarity,
@@ -512,7 +525,7 @@ class Database:
                         """
                         UPDATE gacha_records
                         SET pool_type = ?, banner_id = ?, item_name = ?, item_type = ?,
-                            rarity = ?, is_rate_up = ?, record_hash = ?
+                            rarity = ?, is_rate_up = ?, pulled_at = ?, record_hash = ?
                         WHERE id = ?
                         """,
                         (
@@ -522,6 +535,7 @@ class Database:
                             new_item_type.value,
                             new_rarity,
                             rate_up_val,
+                            new_pulled_at,
                             new_hash,
                             record_id,
                         ),
@@ -534,6 +548,205 @@ class Database:
         with self._lock, self._conn:
             cursor = self._conn.execute("DELETE FROM gacha_records WHERE id = ?", (record_id,))
         return cursor.rowcount > 0
+
+    def delete_records(self, record_ids: Sequence[int]) -> int:
+        """在单个 SQLite 事务中批量删除多条抽卡记录（自动分块防参数上限）。"""
+        unique_ids = list(dict.fromkeys(int(rid) for rid in record_ids))
+        if not unique_ids:
+            return 0
+        deleted = 0
+        chunk_size = 500
+        with self._lock, self._conn:
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = self._conn.execute(
+                    f"DELETE FROM gacha_records WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                deleted += cursor.rowcount
+        return deleted
+
+    def batch_update_records(
+        self,
+        record_ids: Sequence[int],
+        *,
+        pool_type: PoolType | None = None,
+        item_type: ItemType | None = None,
+        rarity: int | None = None,
+        is_rate_up: bool | None = None,
+        update_is_rate_up: bool = False,
+        toggle_is_rate_up: bool = False,
+        banner_id_resolver: Callable[[GachaRecord, PoolType, int], str | None] | None = None,
+        rate_up_guard: Callable[[PoolType, int], bool] | None = None,
+    ) -> tuple[int, int]:
+        """在单事务内批量更新多条记录，单条指纹冲突自动回滚该条并统计跳过数。"""
+        unique_ids = list(dict.fromkeys(int(rid) for rid in record_ids))
+        if not unique_ids:
+            return 0, 0
+        if rarity is not None and rarity not in (3, 4, 5):
+            raise ValueError(f"无效星级: {rarity}")
+
+        updated = 0
+        skipped = 0
+        only_rate_up_op = (
+            pool_type is None
+            and item_type is None
+            and rarity is None
+            and (update_is_rate_up or toggle_is_rate_up)
+        )
+
+        with self._lock, self._conn:
+            for rid in unique_ids:
+                row = self._conn.execute(
+                    "SELECT * FROM gacha_records WHERE id = ?",
+                    (rid,),
+                ).fetchone()
+                if row is None:
+                    skipped += 1
+                    continue
+                existing = _row_to_record(row)
+
+                new_pool = pool_type if pool_type is not None else existing.pool_type
+                new_type = item_type if item_type is not None else existing.item_type
+                new_rarity = rarity if rarity is not None else existing.rarity
+                allow_up = rate_up_guard(new_pool, new_rarity) if rate_up_guard else True
+
+                if toggle_is_rate_up:
+                    if not allow_up:
+                        skipped += 1
+                        continue
+                    new_up: bool | None = existing.is_rate_up is not True
+                elif update_is_rate_up:
+                    if is_rate_up is not None and not allow_up:
+                        if only_rate_up_op:
+                            skipped += 1
+                            continue
+                        new_up = None
+                    else:
+                        new_up = is_rate_up
+                else:
+                    new_up = existing.is_rate_up if allow_up else None
+
+                if banner_id_resolver is not None and pool_type is not None:
+                    new_banner = banner_id_resolver(existing, new_pool, new_rarity)
+                else:
+                    new_banner = existing.banner_id
+
+                new_hash = compute_record_hash(
+                    account_id=existing.account_id,
+                    pool_type=new_pool,
+                    pulled_at=existing.pulled_at,
+                    seq_in_batch=existing.seq_in_batch,
+                    item_name=existing.item_name,
+                    rarity=new_rarity,
+                )
+                rate_up_val = None if new_up is None else int(new_up)
+
+                self._conn.execute("SAVEPOINT sp_batch_upd")
+                try:
+                    self._conn.execute(
+                        """
+                        UPDATE gacha_records
+                        SET pool_type = ?, banner_id = ?, item_type = ?,
+                            rarity = ?, is_rate_up = ?, record_hash = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            new_pool.value,
+                            new_banner,
+                            new_type.value,
+                            new_rarity,
+                            rate_up_val,
+                            new_hash,
+                            rid,
+                        ),
+                    )
+                    self._conn.execute("RELEASE SAVEPOINT sp_batch_upd")
+                    updated += 1
+                except sqlite3.IntegrityError:
+                    self._conn.execute("ROLLBACK TO SAVEPOINT sp_batch_upd")
+                    self._conn.execute("RELEASE SAVEPOINT sp_batch_upd")
+                    skipped += 1
+
+        return updated, skipped
+
+    def restore_deleted_records(self, records: Sequence[GachaRecord]) -> int:
+        """原子撤销删除：按原始快照完整恢复被删除的抽卡记录（保留原 ID 与指纹）。"""
+        if not records:
+            return 0
+        restored = 0
+        with self._lock, self._conn:
+            for rec in records:
+                rate_up_val = None if rec.is_rate_up is None else int(rec.is_rate_up)
+                cursor = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO gacha_records (
+                        id, account_id, remote_id, pool_type, banner_id,
+                        item_name, item_type, rarity, is_rate_up,
+                        pulled_at, seq_in_batch, record_hash, source,
+                        raw_payload, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec.id,
+                        rec.account_id,
+                        rec.remote_id,
+                        rec.pool_type.value,
+                        rec.banner_id,
+                        rec.item_name,
+                        rec.item_type.value,
+                        rec.rarity,
+                        rate_up_val,
+                        rec.pulled_at,
+                        rec.seq_in_batch,
+                        rec.record_hash,
+                        rec.source.value,
+                        rec.raw_payload,
+                        rec.created_at,
+                    ),
+                )
+                if cursor.rowcount > 0:
+                    restored += 1
+        return restored
+
+    def restore_updated_records(self, records: Sequence[GachaRecord]) -> int:
+        """原子撤销修改：将指定记录还原至修改前的完整快照。"""
+        if not records:
+            return 0
+        restored = 0
+        with self._lock, self._conn:
+            for rec in records:
+                rate_up_val = None if rec.is_rate_up is None else int(rec.is_rate_up)
+                self._conn.execute("SAVEPOINT sp_undo_upd")
+                try:
+                    cursor = self._conn.execute(
+                        """
+                        UPDATE gacha_records
+                        SET pool_type = ?, banner_id = ?, item_name = ?, item_type = ?,
+                            rarity = ?, is_rate_up = ?, pulled_at = ?, record_hash = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            rec.pool_type.value,
+                            rec.banner_id,
+                            rec.item_name,
+                            rec.item_type.value,
+                            rec.rarity,
+                            rate_up_val,
+                            rec.pulled_at,
+                            rec.record_hash,
+                            rec.id,
+                        ),
+                    )
+                    self._conn.execute("RELEASE SAVEPOINT sp_undo_upd")
+                    if cursor.rowcount > 0:
+                        restored += 1
+                except sqlite3.IntegrityError:
+                    self._conn.execute("ROLLBACK TO SAVEPOINT sp_undo_upd")
+                    self._conn.execute("RELEASE SAVEPOINT sp_undo_upd")
+        return restored
 
     def list_records_by_time_range(
         self,
@@ -760,3 +973,57 @@ class Database:
             self._conn.backup(dest_conn)
         restrict_path_to_current_user(dest_path)
         return dest_path
+
+    def restore_from(
+        self,
+        source: Path | str,
+        *,
+        safety_backup_dir: Path | None = None,
+    ) -> Path | None:
+        """从本地 SQLite 备份文件安全恢复数据库（完整性与表结构校验 + 自动留存恢复前备份）。"""
+        if is_unc_or_device_path(source):
+            raise ValueError("安全拦截：数据库恢复来源禁止使用 UNC 网络路径或设备路径。")
+        src_path = Path(source)
+        if src_path.is_symlink() or not src_path.is_file():
+            raise ValueError("数据库备份文件不存在或为非法符号链接。")
+        if src_path.stat().st_size > 256 * 1024 * 1024:
+            raise ValueError("数据库备份文件超过 256 MB 安全上限。")
+        if str(self.db_path) != ":memory:" and src_path.resolve() == self.db_path.resolve():
+            raise ValueError("恢复来源不能与当前正在使用的数据库文件相同。")
+
+        ro_uri = f"{src_path.resolve().as_uri()}?mode=ro"
+        with self._lock:
+            try:
+                src_conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+            except sqlite3.Error as exc:
+                raise ValueError(f"无法打开备份数据库：{exc}") from exc
+
+            try:
+                check_row = src_conn.execute("PRAGMA integrity_check").fetchone()
+                if check_row is None or str(check_row[0]).lower() != "ok":
+                    raise ValueError("备份数据库完整性校验失败，文件可能已损坏。")
+                tables = {
+                    str(r[0])
+                    for r in src_conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                required = {"accounts", "gacha_records", "app_settings"}
+                if not required.issubset(tables):
+                    raise ValueError("该文件不是有效的星塔旅人抽卡分析仪数据库备份。")
+
+                safety_path: Path | None = None
+                if safety_backup_dir is not None and str(self.db_path) != ":memory:":
+                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    safety_path = self.backup_to(
+                        safety_backup_dir / f"stella_gacha_pre_restore_{stamp}.db"
+                    )
+
+                src_conn.backup(self._conn)
+                self._conn.execute("PRAGMA foreign_keys = ON;")
+                self.initialize()
+                return safety_path
+            except sqlite3.Error as exc:
+                raise ValueError(f"恢复数据库失败：{exc}") from exc
+            finally:
+                src_conn.close()

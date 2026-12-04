@@ -2,7 +2,7 @@
 ; 由 scripts/build_exe.py 自动调用 ISCC.exe 编译输出 dist/StellaSora-Gacha-Analyzer-v<ver>-Setup.exe
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"
 #endif
 
 #define MyAppName "星塔旅人抽卡分析仪"

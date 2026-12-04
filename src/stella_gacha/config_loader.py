@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,28 @@ CONFIG_FILENAMES: dict[str, str] = {
     "items": "items.json",
 }
 MAX_CONFIG_FILE_BYTES = 16 * 1024 * 1024  # 16 MB 配置文件体积上限（防损坏/超大 JSON DoS）
+
+_ITEM_PUNCT_TRANS = str.maketrans(
+    {
+        "（": "(",
+        "）": ")",
+        "，": ",",
+        "！": "!",
+        "～": "~",
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+        "☆": "★",
+        "：": ":",
+    }
+)
+
+
+def normalize_item_query(text: str) -> str:
+    """统一物品查询串的全半角标点、空白与大小写，避免全/半角混用导致漏匹配。"""
+    translated = text.strip().translate(_ITEM_PUNCT_TRANS)
+    return re.sub(r"\s+", "", translated).lower()
 
 
 def deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -55,11 +78,14 @@ class ConfigBundle:
 
         self._item_by_id: dict[str, ItemConfig] = {}
         self._item_by_name_lower: dict[str, ItemConfig] = {}
+        self._item_by_norm: dict[str, ItemConfig] = {}
         for item in items.items:
             self._item_by_id[item.id.lower()] = item
             self._item_by_name_lower[item.name.strip().lower()] = item
+            self._item_by_norm.setdefault(normalize_item_query(item.name), item)
             for alias in item.aliases:
                 self._item_by_name_lower[alias.strip().lower()] = item
+                self._item_by_norm.setdefault(normalize_item_query(alias), item)
 
         self._banner_by_id: dict[str, BannerConfig] = {
             b.banner_id: b for b in banners.banners
@@ -71,11 +97,15 @@ class ConfigBundle:
             pool_banners.sort(key=lambda b: b.start_at)
 
     def find_item(self, query: str) -> ItemConfig | None:
-        """按物品 ID、标准简体中文名或别名（忽略大小写）查询词典项。"""
+        """按物品 ID、标准简体中文名或别名（忽略大小写与全半角标点差异）查询词典项。"""
         key = query.strip().lower()
         if not key:
             return None
-        return self._item_by_id.get(key) or self._item_by_name_lower.get(key)
+        return (
+            self._item_by_id.get(key)
+            or self._item_by_name_lower.get(key)
+            or self._item_by_norm.get(normalize_item_query(query))
+        )
 
     def get_banner(self, banner_id: str) -> BannerConfig | None:
         """按 banner_id 查询卡池定义。"""

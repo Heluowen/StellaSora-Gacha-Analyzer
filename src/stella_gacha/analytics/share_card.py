@@ -18,6 +18,7 @@ from typing import Literal
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
+from stella_gacha.analytics.item_icons import ItemIconRegistry, get_default_item_icon_registry
 from stella_gacha.analytics.luck_engine import LuckReport
 from stella_gacha.analytics.stats import FiveStarPull
 from stella_gacha.models.schema import Account, PoolType, Region
@@ -1041,10 +1042,12 @@ class ShareCardRenderer:
         custom_font_dir: Path | None = None,
         max_five_star_rows: int = 16,
         game_icon_path: Path | None = None,
+        icon_registry: ItemIconRegistry | None = None,
     ) -> None:
         self.fonts = FontRegistry(custom_font_dir)
         self.max_five_star_rows = max_five_star_rows
         self.game_icon_path = game_icon_path
+        self.icon_registry = icon_registry
 
     def render(
         self,
@@ -1069,7 +1072,7 @@ class ShareCardRenderer:
         hero_h = 138
         kpi_h = 104
         mid_h = 268
-        row_h = 44
+        row_h = 52
         seq_rows_h = len(visible_five_stars) * row_h if visible_five_stars else 58
         seq_h = 74 + seq_rows_h + (28 if hidden_count > 0 else 10)
         footer_h = 42
@@ -1533,9 +1536,12 @@ class ShareCardRenderer:
             )
             return
 
-        bar_x = (MARGIN_X + 306) * s
-        bar_w = (CONTENT_WIDTH - 306 - 144) * s
+        bar_x = (MARGIN_X + 338) * s
+        bar_w = (CONTENT_WIDTH - 338 - 140) * s
         ry = y + 60 * s
+        icon_reg = self.icon_registry or get_default_item_icon_registry()
+        avatar_d = 38 * s
+        avatar_half = avatar_d // 2
 
         # 理论期望竖虚线参考刻度
         exp_ratio = min(0.95, report.expected_5star_pulls / 160.0)
@@ -1566,14 +1572,43 @@ class ShareCardRenderer:
                         (CANVAS_WIDTH - MARGIN_X - 18) * s,
                         ry + (row_h - 3) * s,
                     ),
-                    radius=10 * s,
+                    radius=11 * s,
                     fill=(13, 18, 38, 128),
                 )
 
             ptxt, prgb = POOL_SHORT_TAGS[item.pool_type]
+            if item.triggered_hard_pity:
+                ring_rgba = (248, 113, 113, 240)
+            elif item.is_rate_up is True:
+                ring_rgba = (246, 200, 95, 245)
+            elif item.is_rate_up is False:
+                ring_rgba = (248, 113, 113, 230)
+            else:
+                ring_rgba = (*prgb, 225)
+
+            avatar_img = icon_reg.render_circular_avatar(
+                item.item_name,
+                size=avatar_d,
+                item_type=item.item_type,
+                rarity=5,
+                border_rgba=ring_rgba,
+                border_width=2 * s,
+            )
+            canvas.alpha_composite(avatar_img, ((MARGIN_X + 24) * s, cy - avatar_half))
+
+            _draw_text_anchored(
+                draw,
+                (MARGIN_X + 72) * s,
+                cy,
+                _truncate_text(draw, item.item_name, name_f, 122 * s),
+                name_f,
+                COLOR_TEXT_PRIMARY,
+                align_y="center",
+            )
+
             _draw_rounded_alpha_rect(
                 canvas,
-                ((MARGIN_X + 28) * s, cy - 11 * s, (MARGIN_X + 98) * s, cy + 11 * s),
+                ((MARGIN_X + 202) * s, cy - 11 * s, (MARGIN_X + 270) * s, cy + 11 * s),
                 radius=11 * s,
                 fill=(*prgb, 32),
                 outline=(*prgb, 105),
@@ -1581,7 +1616,7 @@ class ShareCardRenderer:
             )
             _draw_text_anchored(
                 draw,
-                (MARGIN_X + 63) * s,
+                (MARGIN_X + 236) * s,
                 cy,
                 ptxt,
                 tag_f,
@@ -1590,20 +1625,10 @@ class ShareCardRenderer:
                 align_y="center",
             )
 
-            _draw_text_anchored(
-                draw,
-                (MARGIN_X + 110) * s,
-                cy,
-                _truncate_text(draw, item.item_name, name_f, 118 * s),
-                name_f,
-                COLOR_TEXT_PRIMARY,
-                align_y="center",
-            )
-
             if item.triggered_hard_pity:
                 _draw_rounded_alpha_rect(
                     canvas,
-                    ((MARGIN_X + 236) * s, cy - 11 * s, (MARGIN_X + 288) * s, cy + 11 * s),
+                    ((MARGIN_X + 278) * s, cy - 11 * s, (MARGIN_X + 328) * s, cy + 11 * s),
                     radius=7 * s,
                     fill=(248, 113, 113, 40),
                     outline=(248, 113, 113, 150),
@@ -1611,7 +1636,7 @@ class ShareCardRenderer:
                 )
                 _draw_text_anchored(
                     draw,
-                    (MARGIN_X + 262) * s,
+                    (MARGIN_X + 303) * s,
                     cy,
                     "硬保底",
                     tag_f,
@@ -1622,7 +1647,7 @@ class ShareCardRenderer:
             elif item.is_rate_up is True:
                 _draw_rounded_alpha_rect(
                     canvas,
-                    ((MARGIN_X + 240) * s, cy - 11 * s, (MARGIN_X + 284) * s, cy + 11 * s),
+                    ((MARGIN_X + 281) * s, cy - 11 * s, (MARGIN_X + 325) * s, cy + 11 * s),
                     radius=7 * s,
                     fill=(246, 200, 95, 38),
                     outline=(246, 200, 95, 145),
@@ -1630,7 +1655,7 @@ class ShareCardRenderer:
                 )
                 _draw_text_anchored(
                     draw,
-                    (MARGIN_X + 262) * s,
+                    (MARGIN_X + 303) * s,
                     cy,
                     "UP",
                     up_num_f,
@@ -1641,7 +1666,7 @@ class ShareCardRenderer:
             elif item.is_rate_up is False:
                 _draw_rounded_alpha_rect(
                     canvas,
-                    ((MARGIN_X + 240) * s, cy - 11 * s, (MARGIN_X + 284) * s, cy + 11 * s),
+                    ((MARGIN_X + 281) * s, cy - 11 * s, (MARGIN_X + 325) * s, cy + 11 * s),
                     radius=7 * s,
                     fill=(248, 113, 113, 36),
                     outline=(248, 113, 113, 140),
@@ -1649,7 +1674,7 @@ class ShareCardRenderer:
                 )
                 _draw_text_anchored(
                     draw,
-                    (MARGIN_X + 262) * s,
+                    (MARGIN_X + 303) * s,
                     cy,
                     "歪",
                     tag_f,
@@ -1676,7 +1701,7 @@ class ShareCardRenderer:
 
             _draw_text_anchored(
                 draw,
-                bar_x + bar_w + 58 * s,
+                bar_x + bar_w + 56 * s,
                 cy,
                 f"{item.pulls_since_last_5star} 抽",
                 pull_f,

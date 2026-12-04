@@ -177,3 +177,80 @@ def test_game_icon_loader_safety_and_fallback(monkeypatch: Any, tmp_path: Path) 
     monkeypatch.setattr(share_card_mod, "load_game_brand_icon", lambda **_kw: None)
     img = ShareCardRenderer().render(LuckEngine(config, simulations=500).evaluate([]))
     assert img.width == CANVAS_WIDTH
+
+
+def test_item_icon_registry_lookup_override_and_fallback(tmp_path: Path) -> None:
+    """校验全量旅人/秘纹图标匹配、别名归一化、用户目录优先覆盖与圆形首字兜底。"""
+    from stella_gacha.analytics.item_icons import ItemIconRegistry
+
+    paths = get_app_paths(data_dir=tmp_path / "data")
+    config = ConfigLoader(paths).load()
+    user_dir = tmp_path / "user_icons"
+    reg = ItemIconRegistry(
+        items=list(config.items.items),
+        bundled_dir=paths.bundled_icons_dir,
+        user_dir=user_dir,
+    )
+
+    # 1. 内置图标全量覆盖：标准名、全半角括号别名、WIKI 桥接别名及最新秘纹均能命中
+    assert reg.resolve_icon_path("尘沙(源初)", ItemType.TREKKER) is not None
+    assert reg.resolve_icon_path("菈露（圣夜）", ItemType.TREKKER) is not None
+    assert reg.resolve_icon_path("鹿鸣", ItemType.DISC) is not None
+    assert reg.resolve_icon_path("指引前路的启明星", ItemType.DISC) is not None
+    assert reg.resolve_icon_path("乐在其中", ItemType.DISC) is not None
+    assert len(list(paths.bundled_icons_dir.glob("*.png"))) >= 145
+
+    # 2. 用户目录覆盖优先级高于内置目录
+    user_dir.mkdir(parents=True, exist_ok=True)
+    custom_png = user_dir / "tk_shia.png"
+    Image.new("RGBA", (64, 64), (10, 220, 120, 255)).save(custom_png, format="PNG")
+    reg.clear_cache()
+    resolved = reg.resolve_icon_path("希娅", ItemType.TREKKER)
+    assert resolved == custom_png
+    avatar = reg.render_circular_avatar("希娅", size=40, item_type=ItemType.TREKKER, rarity=5)
+    assert avatar.size == (40, 40)
+    assert avatar.getpixel((0, 0))[3] == 0  # 圆角外透明
+    center_px = avatar.getpixel((20, 20))
+    assert center_px[1] > 180 and center_px[0] < 60  # 命中绿色用户覆盖图
+
+    # 3. 未知角色安全渲染圆形首字兜底徽标
+    fallback = reg.render_circular_avatar(
+        "未来新旅人", size=36, item_type=ItemType.TREKKER, rarity=5
+    )
+    assert fallback.size == (36, 36)
+    assert fallback.getpixel((0, 0))[3] == 0
+    assert fallback.getpixel((18, 18))[3] > 200
+
+
+def test_import_icon_pack_zip_valid_and_security_guards(tmp_path: Path) -> None:
+    """校验图标包导入功能与防 Zip-Slip、防非法文件/UNC 路径拦截。"""
+    import io
+    import zipfile
+
+    import pytest
+
+    from stella_gacha.analytics.item_icons import import_icon_pack_zip
+
+    buf = io.BytesIO()
+    Image.new("RGBA", (96, 64), (80, 120, 250, 255)).save(buf, format="PNG")
+    valid_png = buf.getvalue()
+
+    zip_path = tmp_path / "pack.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("icons/tk_custom_star.png", valid_png)
+        zf.writestr("../../evil_escape.png", valid_png)
+        zf.writestr("notes.txt", b"not an image")
+        zf.writestr("corrupt.png", b"broken-bytes")
+
+    dest = tmp_path / "imported_icons"
+    imported = import_icon_pack_zip(zip_path, dest)
+    assert imported == 1
+    saved = dest / "tk_custom_star.png"
+    assert saved.is_file()
+    with Image.open(saved) as im:
+        assert im.size == (128, 128)
+    assert not (dest / "evil_escape.png").exists()
+    assert not (tmp_path / "evil_escape.png").exists()
+
+    with pytest.raises(ValueError):
+        import_icon_pack_zip(Path(r"\\attacker.invalid\share\pack.zip"), dest)

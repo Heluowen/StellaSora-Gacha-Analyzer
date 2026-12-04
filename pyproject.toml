@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stella-sora-gacha-analyzer"
-version = "1.0.0"
+version = "1.1.0"
 description = "《星塔旅人》离线视觉 OCR 抽卡采集、多卡池双轨保底统计与欧非智能评估桌面工具"
 readme = "README.md"
 license = "MIT"

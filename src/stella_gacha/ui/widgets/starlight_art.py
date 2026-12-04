@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from PIL import Image
 from PIL.ImageQt import ImageQt
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -12,6 +13,7 @@ from PySide6.QtGui import (
     QColor,
     QFont,
     QIcon,
+    QImage,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -22,6 +24,7 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 from PySide6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QScrollArea,
@@ -31,7 +34,11 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
+    FluentIcon,
+    InfoBar,
+    InfoBarPosition,
     MessageBoxBase,
+    PushButton,
     StrongBodyLabel,
     SubtitleLabel,
     isDarkTheme,
@@ -424,8 +431,26 @@ class DimensionScoreRow(QWidget):
         self.tier_lbl.setStyleSheet(f"color: {col}; font-weight: 600;")
 
 
+def copy_pil_image_to_clipboard(pil_img: Image.Image) -> bool:
+    """将 Pillow 战报图直接写入系统剪贴板，支持一键 Ctrl+V 粘贴到聊天窗口。"""
+    clipboard = QApplication.clipboard()
+    if clipboard is None:
+        return False
+    rgba = pil_img.convert("RGBA")
+    raw = rgba.tobytes("raw", "RGBA")
+    qimg = QImage(
+        raw,
+        rgba.width,
+        rgba.height,
+        rgba.width * 4,
+        QImage.Format.Format_RGBA8888,
+    ).copy()
+    clipboard.setImage(qimg)
+    return True
+
+
 class ShareCardPreviewDialog(MessageBoxBase):
-    """内置高清 PNG 战报长图预览弹窗。"""
+    """内置高清 PNG 战报长图预览弹窗（支持一键复制剪贴板与导出文件）。"""
 
     def __init__(
         self,
@@ -436,13 +461,23 @@ class ShareCardPreviewDialog(MessageBoxBase):
         hide_uid: bool = False,
     ) -> None:
         super().__init__(parent)
+        head_row = QHBoxLayout()
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
         self.title_lbl = SubtitleLabel("战报预览", self)
-        self.viewLayout.addWidget(self.title_lbl)
+        title_col.addWidget(self.title_lbl)
         privacy_tip = CaptionLabel(
             "已隐藏 UID" if hide_uid else "含 UID（可在报告页切换隐藏）",
             self,
         )
-        self.viewLayout.addWidget(privacy_tip)
+        title_col.addWidget(privacy_tip)
+        head_row.addLayout(title_col)
+        head_row.addStretch(1)
+
+        self.copy_btn = PushButton(FluentIcon.COPY, "复制图片", self)
+        self.copy_btn.clicked.connect(self._on_copy_to_clipboard)
+        head_row.addWidget(self.copy_btn)
+        self.viewLayout.addLayout(head_row)
 
         pil_img = ShareCardRenderer().render(
             report, account=account, hide_uid=hide_uid
@@ -468,3 +503,14 @@ class ShareCardPreviewDialog(MessageBoxBase):
         self.yesButton.setText("导出 PNG")
         self.cancelButton.setText("关闭")
         self.widget.setMinimumWidth(640)
+
+    def _on_copy_to_clipboard(self) -> None:
+        if copy_pil_image_to_clipboard(self.rendered_image):
+            InfoBar.success(
+                title="已复制到剪贴板",
+                content="可直接 Ctrl+V 粘贴到聊天窗口",
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=2600,
+                parent=self,
+            )

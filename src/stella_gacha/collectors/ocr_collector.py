@@ -59,6 +59,45 @@ _TIMESTAMP_RE = re.compile(
     r"[日\s]*(\d{1,2})\s*[:：]\s*(\d{2})(?:\s*[:：]\s*(\d{2}))?"
 )
 _CLEAN_NAME_EDGE_RE = re.compile(r"^[\s·•\-_—:：,，.。/\\|]+|[\s·•\-_—:：,，.。/\\|]+$")
+_DECOR_STRIP_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+_PURE_STAR_NOISE_RE = re.compile(r"^[★☆*·•\s]+$")
+_OCR_PUNCT_TRANS = str.maketrans(
+    {
+        "（": "(",
+        "）": ")",
+        "，": ",",
+        "！": "!",
+        "～": "~",
+        "“": '"',
+        "”": '"',
+        "‘": "'",
+        "’": "'",
+        "☆": "★",
+        "*": "★",
+        "：": ":",
+    }
+)
+_TS_OCR_TRANS = str.maketrans({"O": "0", "o": "0", "l": "1", "I": "1", "；": ":"})
+
+# RapidOCR (PP-OCRv4) 实测 OOV 缺字与高频视觉形近字等价组（仅用于词典候选比对，绝不改写未知新角色）
+_OCR_CONFUSABLE_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"嘭", "膨", "彭", "砰"}),  # OOV: ★~嘭嘭少女~★
+    frozenset({"菈", "拉", "苔", "落", "莅", "苙"}),  # OOV: 菈露 / 圣夜菈露
+    frozenset({"冀", "翼"}),  # 14px 实测: 希冀 -> 希翼
+    frozenset({"霭", "露", "霞"}),  # 实测: 朝霭 -> 朝露
+    frozenset({"潋", "激", "敛"}),  # 14px 实测: 潋滟故池水 -> 激滟/敛滟
+    frozenset({"帷", "惟", "维"}),  # 14px 实测: 罗帷春染岁朝新 -> 罗惟
+    frozenset({"芮", "瑞", "茵"}),  # 格芮
+    frozenset({"槿", "瑾", "谨"}),  # 紫槿
+    frozenset({"铃", "玲"}),  # 花铃
+    frozenset({"灭", "火"}),  # 黯灭
+    frozenset({"水", "木"}),  # 潋滟故池水
+)
+_CHAR_TO_CANON_CONFUSABLE: dict[str, str] = {}
+for _grp in _OCR_CONFUSABLE_GROUPS:
+    _rep = min(_grp)
+    for _ch in _grp:
+        _CHAR_TO_CANON_CONFUSABLE[_ch] = _rep
 
 # 表头列名容错词表
 _HEADER_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -284,8 +323,9 @@ def parse_ocr_item_type(text: str) -> ItemType:
 
 
 def parse_ocr_timestamp(text: str) -> str | None:
-    """解析游戏招募历史时间（兼容无空格 `2026/11/2804:28` 与标准带秒格式）。"""
-    match = _TIMESTAMP_RE.search(text)
+    """解析游戏招募历史时间（兼容无空格 `2026/11/2804:28`、O/l 数字误识与带秒格式）。"""
+    normalized = text.translate(_TS_OCR_TRANS)
+    match = _TIMESTAMP_RE.search(normalized)
     if match is None:
         return None
     year, month, day, hour, minute = (int(match.group(i)) for i in range(1, 6))
@@ -297,6 +337,59 @@ def parse_ocr_timestamp(text: str) -> str | None:
     return dt.strftime(TIMESTAMP_FORMAT)
 
 
+def _norm_ocr_name(text: str) -> str:
+    return re.sub(r"\s+", "", text.strip().translate(_OCR_PUNCT_TRANS)).lower()
+
+
+def _extract_core_text(text: str) -> str:
+    return _DECOR_STRIP_RE.sub("", text).lower()
+
+
+def _collapse_repeats(text: str) -> str:
+    if len(text) <= 1:
+        return text
+    out: list[str] = [text[0]]
+    for ch in text[1:]:
+        if ch != out[-1]:
+            out.append(ch)
+    return "".join(out)
+
+
+def _to_confusable_skeleton(text: str) -> str:
+    return "".join(_CHAR_TO_CANON_CONFUSABLE.get(ch, ch) for ch in text)
+
+
+def _candidate_similarity(raw_norm: str, raw_core: str, cand_text: str) -> float:
+    """融合完整归一串、去装饰符号核心词干、形近等价骨架与 CTC 叠字折叠的综合相似度。"""
+    cand_norm = _norm_ocr_name(cand_text)
+    sim_full = difflib.SequenceMatcher(None, raw_norm, cand_norm).ratio()
+    best = sim_full
+
+    cand_core = _extract_core_text(cand_text)
+    if len(raw_core) >= 2 and len(cand_core) >= 2:
+        sim_core = difflib.SequenceMatcher(None, raw_core, cand_core).ratio()
+        best = max(best, sim_core)
+
+        # 视觉形近等价组比对（仅在字符长度相近时启用，防止短串误拉高）
+        raw_sk = _to_confusable_skeleton(raw_core)
+        cand_sk = _to_confusable_skeleton(cand_core)
+        if abs(len(raw_sk) - len(cand_sk)) <= 1:
+            sim_sk = difflib.SequenceMatcher(None, raw_sk, cand_sk).ratio()
+            best = max(best, sim_sk * 0.96)
+
+        # CTC 叠字吞并补偿（仅当词典候选本身含连续叠字如「嘭嘭」「转转」时生效）
+        cand_dedup = _collapse_repeats(cand_sk)
+        if len(cand_dedup) < len(cand_sk):
+            raw_dedup = _collapse_repeats(raw_sk)
+            if len(raw_dedup) >= 3 and raw_dedup == cand_dedup:
+                best = max(best, 0.95)
+            elif len(raw_dedup) >= 3:
+                sim_dedup = difflib.SequenceMatcher(None, raw_dedup, cand_dedup).ratio()
+                best = max(best, sim_dedup * 0.90)
+
+    return best
+
+
 def fuzzy_correct_item_name(
     raw_name: str,
     *,
@@ -305,7 +398,7 @@ def fuzzy_correct_item_name(
     score: float,
     config: ConfigBundle,
 ) -> tuple[str, bool]:
-    """利用内置词典做安全名称归一与低置信度纠错，绝不误改未收录新角色/秘纹。"""
+    """利用内置词典做多视角安全归一与形近/OOV/叠字纠错，绝不误改未收录新角色/秘纹。"""
     cleaned = _CLEAN_NAME_EDGE_RE.sub("", raw_name.strip())
     if not cleaned:
         return raw_name.strip(), False
@@ -323,7 +416,47 @@ def fuzzy_correct_item_name(
     if not candidates:
         return cleaned, False
 
-    # 1 字残缺抢救（如生僻字丢字「朝」->「朝霭」）：仅在同星级同类别下存在唯一首字匹配时补全
+    raw_norm = _norm_ocr_name(cleaned)
+    raw_core = _extract_core_text(cleaned)
+
+    # 1. 去装饰符号后的核心词干精确唯一命中（如「清扫时间DAYO」->「清扫时间DA♥YO」）
+    if len(raw_core) >= 2:
+        core_hits = [
+            c.name
+            for c in candidates
+            if _extract_core_text(c.name) == raw_core
+            or any(_extract_core_text(a) == raw_core for a in c.aliases)
+        ]
+        if len(core_hits) == 1:
+            return core_hits[0], True
+
+        # 2. 视觉形近等价组 + 叠字折叠唯一命中（如 希翼->希冀、膨少女->★~嘭嘭少女~★）
+        raw_sk = _to_confusable_skeleton(raw_core)
+        raw_sk_dedup = _collapse_repeats(raw_sk)
+        sk_hits: list[str] = []
+        for c in candidates:
+            forms = [c.name, *c.aliases]
+            matched_form = False
+            for form in forms:
+                fc = _extract_core_text(form)
+                fsk = _to_confusable_skeleton(fc)
+                if fsk == raw_sk and len(fc) == len(raw_core):
+                    matched_form = True
+                    break
+                fsk_dedup = _collapse_repeats(fsk)
+                if (
+                    len(fsk_dedup) < len(fsk)
+                    and len(raw_sk_dedup) >= 3
+                    and fsk_dedup == raw_sk_dedup
+                ):
+                    matched_form = True
+                    break
+            if matched_form:
+                sk_hits.append(c.name)
+        if len(sk_hits) == 1:
+            return sk_hits[0], True
+
+    # 3. 1 字残缺抢救（如生僻字丢字「朝」->「朝霭」）：仅在同星级同类别下存在唯一首字匹配时补全
     if len(cleaned) == 1:
         prefix_matches = [c.name for c in candidates if c.name.startswith(cleaned)]
         if len(prefix_matches) == 1:
@@ -332,24 +465,25 @@ def fuzzy_correct_item_name(
 
     scored: list[tuple[float, str]] = []
     for cand in candidates:
-        best_ratio = difflib.SequenceMatcher(None, cleaned, cand.name).ratio()
+        best_ratio = _candidate_similarity(raw_norm, raw_core, cand.name)
         for alias in cand.aliases:
-            best_ratio = max(best_ratio, difflib.SequenceMatcher(None, cleaned, alias).ratio())
+            best_ratio = max(best_ratio, _candidate_similarity(raw_norm, raw_core, alias))
         scored.append((best_ratio, cand.name))
     scored.sort(key=lambda pair: pair[0], reverse=True)
     top_ratio, top_name = scored[0]
     second_ratio = scored[1][0] if len(scored) > 1 else 0.0
 
-    if len(cleaned) >= 3 and top_ratio >= 0.72 and (top_ratio - second_ratio) >= 0.08:
+    if len(raw_core) >= 3 and top_ratio >= 0.72 and (top_ratio - second_ratio) >= 0.08:
         return top_name, True
 
+    top_core = _extract_core_text(top_name)
     if (
-        len(cleaned) == 2
+        len(raw_core) == 2
         and score < 0.78
         and top_ratio >= 0.50
         and second_ratio < top_ratio
-        and len(top_name) == 2
-        and (cleaned[0] == top_name[0] or cleaned[1] == top_name[1])
+        and len(top_core) == 2
+        and (raw_core[0] == top_core[0] or raw_core[1] == top_core[1])
     ):
         return top_name, True
 
@@ -678,6 +812,12 @@ def _extract_rows_from_boxes(
             elif box.cx < b_type_name:
                 continue
             elif box.cx < b_name_banner:
+                # 过滤紧贴星级列右侧溢出的纯星星噪声框（如 DBNet 误检的 "★★★"）
+                if (
+                    box.cx < geometry.col_name_x - 0.06 * geometry.table_span_x
+                    and _PURE_STAR_NOISE_RE.match(box.text)
+                ):
+                    continue
                 name_parts.append(box)
             elif box.cx < b_banner_time:
                 banner_parts.append(box)

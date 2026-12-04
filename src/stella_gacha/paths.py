@@ -84,6 +84,16 @@ class AppPaths:
     exports_dir: Path
     db_path: Path
 
+    @property
+    def bundled_icons_dir(self) -> Path:
+        """随程序分发的内置角色/秘纹图标目录。"""
+        return self.assets_dir / "icons" / "items"
+
+    @property
+    def user_icons_dir(self) -> Path:
+        """用户可自定义覆盖/补充的角色与秘纹图标目录。"""
+        return self.data_dir / "icons" / "items"
+
     def ensure_user_dirs(self) -> None:
         """确保可写的用户数据目录存在并收紧全部用户私有目录 ACL 权限。"""
         self.data_dir.mkdir(parents=True, exist_ok=True)
