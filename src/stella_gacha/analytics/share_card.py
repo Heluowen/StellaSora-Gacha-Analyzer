@@ -1,9 +1,15 @@
-"""高清星辉暗夜风 PNG 抽卡欧非战报长图渲染器（纯 Pillow + 2x 超采样抗锯齿 + 真实 Alpha 混合）。"""
+"""高清星夜玻璃 Bento 风 PNG 抽卡战报渲染器（2x 超采样抗锯齿 + 本地 xtlr 游戏图标只读提取）。"""
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
+import io
 import math
+import os
 import re
+import struct
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,34 +21,37 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 from stella_gacha.analytics.luck_engine import LuckReport
 from stella_gacha.analytics.stats import FiveStarPull
 from stella_gacha.models.schema import Account, PoolType, Region
+from stella_gacha.paths import get_app_paths, is_unc_or_device_path
 
 FontType = ImageFont.FreeTypeFont | ImageFont.ImageFont
 
 # -----------------------------------------------------------------------------
-# 色彩主题与视觉常量（星辉深空蓝紫 × 流光香槟金）
+# 画布尺寸、主题色与安全上限常量
 # -----------------------------------------------------------------------------
 CANVAS_WIDTH = 1080
 MARGIN_X = 40
 CONTENT_WIDTH = CANVAS_WIDTH - MARGIN_X * 2  # 1000px
-CARD_RADIUS = 22
+RENDER_SCALE = 2
 
-COLOR_BG_TOP = (10, 13, 32)
-COLOR_BG_MID = (20, 25, 58)
-COLOR_BG_BOTTOM = (12, 16, 38)
+MAX_LNK_BYTES = 64 * 1024
+MAX_ICON_RESOURCE_BYTES = 4 * 1024 * 1024
+MAX_ICON_DIMENSION = 1024
 
-COLOR_CARD_FILL = (21, 27, 58, 224)
-COLOR_CARD_BORDER = (156, 176, 255, 68)
-COLOR_CARD_HIGHLIGHT = (255, 255, 255, 48)
+ALLOWED_GAME_EXE_NAMES: frozenset[str] = frozenset(
+    {
+        "xtlr.exe",
+        "stellasora.exe",
+        "stellasora_cn_gamelauncher.exe",
+        "stellasora_gamelauncher.exe",
+    }
+)
+PRIMARY_GAME_EXE_NAMES: tuple[str, ...] = ("xtlr.exe", "stellasora.exe")
 
 COLOR_TEXT_PRIMARY = (244, 247, 255, 255)
-COLOR_TEXT_SECONDARY = (182, 194, 228, 255)
-COLOR_TEXT_MUTED = (128, 142, 184, 255)
-COLOR_GOLD = (246, 200, 95, 255)
-COLOR_VIOLET = (167, 139, 250, 255)
-COLOR_CYAN = (56, 189, 248, 255)
-COLOR_EMERALD = (52, 211, 153, 255)
-COLOR_AMBER = (251, 191, 36, 255)
-COLOR_CRIMSON = (248, 113, 113, 255)
+COLOR_TEXT_SECONDARY = (164, 176, 212, 255)
+COLOR_TEXT_MUTED = (108, 120, 158, 255)
+COLOR_CARD_BG = (20, 26, 50, 224)
+COLOR_CARD_BORDER = (138, 162, 238, 62)
 
 REGION_LABELS: dict[Region, str] = {
     Region.CN: "国服",
@@ -55,12 +64,19 @@ POOL_SHORT_TAGS: dict[PoolType, tuple[str, tuple[int, int, int]]] = {
     PoolType.LIMITED_DISC: ("秘纹限定", (244, 114, 182)),
     PoolType.STANDARD_TREKKER: ("常驻旅人", (96, 165, 250)),
     PoolType.STANDARD_DISC: ("常驻秘纹", (56, 189, 248)),
-    PoolType.BEGINNER: ("新手启程", (52, 211, 153)),
+    PoolType.BEGINNER: ("新手池", (52, 211, 153)),
 }
 
-# 中文行首避头标点集合（防止句号/逗号/右括号孤悬新行）
-NO_START_CHARS = set("。，、；：！？）】》”’%.,;:!?)")
-TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_./:%+-]+|.", re.DOTALL)
+_LNK_ASCII_EXE_RE = re.compile(r"[A-Za-z]:\\[^:\x00-\x1f\"<>|*?\r\n]{3,240}\.exe", re.I)
+_LNK_UTF16_EXE_RE = re.compile(
+    rb"[A-Za-z]\x00:\x00\\\x00(?:[^:\x00\"<>|*?\r\n]\x00){3,240}\.\x00e\x00x\x00e\x00",
+    re.I,
+)
+_GAME_KEYWORDS = ("星塔旅人", "stellasora", "stella sora", "xtlr")
+
+# 进程级内存缓存（避免预览与导出重复扫描磁盘/注册表）
+_CACHED_GAME_ICON: Image.Image | None = None
+_GAME_ICON_SEARCHED: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +98,436 @@ GRADE_THEMES: dict[str, GradeTheme] = {
 }
 
 
+# -----------------------------------------------------------------------------
+# 本地 xtlr 游戏图标只读发现与安全提取（零执行、零子进程、带内置图标兜底）
+# -----------------------------------------------------------------------------
+def _is_safe_exe_candidate(path: Path) -> bool:
+    raw = str(path)
+    if not raw or is_unc_or_device_path(raw):
+        return False
+    if path.name.lower() not in ALLOWED_GAME_EXE_NAMES:
+        return False
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _clean_registry_path(raw: str) -> Path | None:
+    text = raw.strip().strip('"')
+    if not text:
+        return None
+    if "," in text:
+        head, tail = text.rsplit(",", 1)
+        if tail.strip().lstrip("-").isdigit():
+            text = head.strip().strip('"')
+    if not text or is_unc_or_device_path(text):
+        return None
+    return Path(text)
+
+
+def _expand_sibling_game_exes(anchor_exe: Path) -> list[Path]:
+    """从启动器或安装目录只读探测同级目录内的 xtlr.exe（优先主程序而非启动器）。"""
+    found: list[Path] = []
+    if _is_safe_exe_candidate(anchor_exe):
+        found.append(anchor_exe)
+
+    search_dirs: list[Path] = []
+    with contextlib.suppress(OSError):
+        if anchor_exe.parent.is_dir() and not anchor_exe.parent.is_symlink():
+            search_dirs.append(anchor_exe.parent)
+            parent2 = anchor_exe.parent.parent
+            if parent2.is_dir() and not parent2.is_symlink():
+                search_dirs.append(parent2)
+
+    for base in search_dirs:
+        for exe_name in PRIMARY_GAME_EXE_NAMES:
+            direct = base / exe_name
+            if _is_safe_exe_candidate(direct):
+                found.append(direct)
+        try:
+            for child in base.iterdir():
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                for exe_name in PRIMARY_GAME_EXE_NAMES:
+                    sub = child / exe_name
+                    if _is_safe_exe_candidate(sub):
+                        found.append(sub)
+        except OSError:
+            continue
+    return found
+
+
+def _scan_registry_for_game_exes() -> list[Path]:
+    """只读查询 Windows 卸载注册表项中的《星塔旅人》安装路径。"""
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    roots = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    results: list[Path] = []
+    for hive, subkey in roots:
+        try:
+            with winreg.OpenKey(hive, subkey) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(root_key, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    try:
+                        with winreg.OpenKey(root_key, name) as entry:
+                            disp = ""
+                            with contextlib.suppress(OSError):
+                                disp = str(winreg.QueryValueEx(entry, "DisplayName")[0])
+                            hay = f"{name} {disp}".lower()
+                            if not any(kw in hay for kw in _GAME_KEYWORDS):
+                                continue
+                            for val_name in ("DisplayIcon", "InstallLocation"):
+                                raw_val = ""
+                                with contextlib.suppress(OSError):
+                                    raw_val = str(winreg.QueryValueEx(entry, val_name)[0])
+                                parsed = _clean_registry_path(raw_val)
+                                if parsed is None:
+                                    continue
+                                if parsed.suffix.lower() == ".exe":
+                                    results.extend(_expand_sibling_game_exes(parsed))
+                                elif parsed.is_dir() and not parsed.is_symlink():
+                                    for exe_name in PRIMARY_GAME_EXE_NAMES:
+                                        results.extend(
+                                            _expand_sibling_game_exes(parsed / exe_name)
+                                        )
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return results
+
+
+def _scan_shortcuts_for_game_exes() -> list[Path]:
+    """纯字节只读解析桌面与开始菜单中的《星塔旅人》快捷方式（不调用 COM / Shell）。"""
+    if sys.platform != "win32":
+        return []
+
+    dirs: list[Path] = []
+    for env_key, rel in (
+        ("PUBLIC", "Desktop"),
+        ("USERPROFILE", "Desktop"),
+        ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
+        ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
+    ):
+        base = os.environ.get(env_key, "")
+        if base and not is_unc_or_device_path(base):
+            cand_dir = Path(base) / rel
+            with contextlib.suppress(OSError):
+                if cand_dir.is_dir() and not cand_dir.is_symlink():
+                    dirs.append(cand_dir)
+
+    results: list[Path] = []
+    for root in dirs:
+        lnk_candidates: list[Path] = []
+        with contextlib.suppress(OSError):
+            for entry in root.iterdir():
+                if entry.is_symlink():
+                    continue
+                if entry.is_file() and entry.suffix.lower() == ".lnk":
+                    lnk_candidates.append(entry)
+                elif entry.is_dir() and any(kw in entry.name.lower() for kw in _GAME_KEYWORDS):
+                    with contextlib.suppress(OSError):
+                        for sub in entry.iterdir():
+                            if (
+                                not sub.is_symlink()
+                                and sub.is_file()
+                                and sub.suffix.lower() == ".lnk"
+                            ):
+                                lnk_candidates.append(sub)
+
+        for lnk in lnk_candidates:
+            if not any(kw in lnk.stem.lower() for kw in _GAME_KEYWORDS):
+                continue
+            try:
+                if lnk.stat().st_size > MAX_LNK_BYTES:
+                    continue
+                raw = lnk.read_bytes()
+            except OSError:
+                continue
+
+            raw_paths: set[str] = set()
+            for enc in ("ascii", "gbk"):
+                text = raw.decode(enc, errors="ignore")
+                for m in _LNK_ASCII_EXE_RE.finditer(text):
+                    raw_paths.add(m.group(0))
+            for bm in _LNK_UTF16_EXE_RE.finditer(raw):
+                raw_paths.add(bm.group(0).decode("utf-16le", errors="ignore"))
+
+            for rp in raw_paths:
+                if not is_unc_or_device_path(rp):
+                    results.extend(_expand_sibling_game_exes(Path(rp)))
+    return results
+
+
+def _scan_running_game_exes() -> list[Path]:
+    """若游戏正在运行，通过只读 Win32 进程快照定位 xtlr.exe 路径。"""
+    if sys.platform != "win32":
+        return []
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return []
+    kernel32 = windll.kernel32
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return []
+
+    results: list[Path] = []
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        if kernel32.Process32FirstW(snap, ctypes.byref(entry)):
+            while True:
+                exe_name = str(entry.szExeFile).lower()
+                if exe_name in ALLOWED_GAME_EXE_NAMES:
+                    # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000（跨 UIPI 安全只读）
+                    hproc = kernel32.OpenProcess(0x1000, False, entry.th32ProcessID)
+                    if hproc:
+                        try:
+                            buf = ctypes.create_unicode_buffer(1024)
+                            size = ctypes.c_uint32(1024)
+                            if kernel32.QueryFullProcessImageNameW(
+                                hproc, 0, buf, ctypes.byref(size)
+                            ):
+                                cand = Path(buf.value)
+                                results.extend(_expand_sibling_game_exes(cand))
+                        finally:
+                            kernel32.CloseHandle(hproc)
+                if not kernel32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+    return results
+
+
+def discover_local_game_executables() -> list[Path]:
+    """只读发现本机《星塔旅人》可执行文件路径（优先 xtlr.exe，其次启动器）。"""
+    seen: set[str] = set()
+    primary: list[Path] = []
+    secondary: list[Path] = []
+
+    for finder in (
+        _scan_running_game_exes,
+        _scan_registry_for_game_exes,
+        _scan_shortcuts_for_game_exes,
+    ):
+        for cand in finder():
+            if not _is_safe_exe_candidate(cand):
+                continue
+            try:
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            key = str(resolved).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if resolved.name.lower() in PRIMARY_GAME_EXE_NAMES:
+                primary.append(resolved)
+            else:
+                secondary.append(resolved)
+    return [*primary, *secondary]
+
+
+def extract_icon_from_pe_readonly(exe_path: Path) -> Image.Image | None:
+    """使用非执行 DATAFILE 映射从 Windows PE 文件中安全只读提取最高清图标帧。"""
+    if sys.platform != "win32" or not _is_safe_exe_candidate(exe_path):
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+
+    kernel32 = windll.kernel32
+    # LOAD_LIBRARY_AS_DATAFILE (0x02) | LOAD_LIBRARY_AS_IMAGE_RESOURCE (0x20)
+    flags = 0x00000002 | 0x00000020
+    rt_icon = 3
+
+    enum_cb_type = ctypes.WINFUNCTYPE(
+        ctypes.c_bool,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )
+    kernel32.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.LoadLibraryExW.restype = ctypes.c_void_p
+    kernel32.FindResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.FindResourceW.restype = ctypes.c_void_p
+    kernel32.LoadResource.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.LoadResource.restype = ctypes.c_void_p
+    kernel32.LockResource.argtypes = [ctypes.c_void_p]
+    kernel32.LockResource.restype = ctypes.c_void_p
+    kernel32.SizeofResource.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.SizeofResource.restype = ctypes.c_uint32
+    kernel32.EnumResourceNamesW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        enum_cb_type,
+        ctypes.c_void_p,
+    ]
+    kernel32.EnumResourceNamesW.restype = ctypes.c_bool
+    kernel32.FreeLibrary.argtypes = [ctypes.c_void_p]
+
+    hmod = kernel32.LoadLibraryExW(str(exe_path), None, flags)
+    if not hmod:
+        return None
+
+    best_img: Image.Image | None = None
+    best_area = 0
+    try:
+        names: list[int] = []
+
+        def _collect(_hm: object, _tp: object, name: int, _lp: object) -> bool:
+            names.append(name)
+            return True
+
+        kernel32.EnumResourceNamesW(hmod, ctypes.c_void_p(rt_icon), enum_cb_type(_collect), None)
+        for res_name in names[:64]:
+            hres = kernel32.FindResourceW(hmod, ctypes.c_void_p(res_name), ctypes.c_void_p(rt_icon))
+            if not hres:
+                continue
+            size = int(kernel32.SizeofResource(hmod, hres))
+            if size <= 0 or size > MAX_ICON_RESOURCE_BYTES:
+                continue
+            hglob = kernel32.LoadResource(hmod, hres)
+            if not hglob:
+                continue
+            ptr = kernel32.LockResource(hglob)
+            if not ptr:
+                continue
+            raw = ctypes.string_at(ptr, size)
+
+            decoded: Image.Image | None = None
+            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                with (
+                    contextlib.suppress(Exception),
+                    Image.open(io.BytesIO(raw)) as img,
+                ):
+                    if (
+                        16 <= img.width <= MAX_ICON_DIMENSION
+                        and 16 <= img.height <= MAX_ICON_DIMENSION
+                    ):
+                        decoded = img.convert("RGBA")
+            elif len(raw) >= 40:
+                w = struct.unpack_from("<i", raw, 4)[0]
+                h = struct.unpack_from("<i", raw, 8)[0] // 2
+                bpp = struct.unpack_from("<H", raw, 14)[0]
+                if 16 <= w <= MAX_ICON_DIMENSION and 16 <= h <= MAX_ICON_DIMENSION:
+                    ico_hdr = struct.pack("<HHH", 0, 1, 1)
+                    entry = struct.pack(
+                        "<BBBBHHII",
+                        w if w < 256 else 0,
+                        h if h < 256 else 0,
+                        0,
+                        0,
+                        1,
+                        bpp,
+                        len(raw),
+                        22,
+                    )
+                    with (
+                        contextlib.suppress(Exception),
+                        Image.open(io.BytesIO(ico_hdr + entry + raw)) as img,
+                    ):
+                        decoded = img.convert("RGBA")
+
+            if decoded is not None:
+                area = decoded.width * decoded.height
+                if area > best_area:
+                    best_area = area
+                    best_img = decoded
+    finally:
+        kernel32.FreeLibrary(hmod)
+
+    return best_img
+
+
+def _load_image_file_icon(path: Path) -> Image.Image | None:
+    if is_unc_or_device_path(str(path)):
+        return None
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ICON_RESOURCE_BYTES:
+            return None
+        with Image.open(path) as img:
+            if not (
+                16 <= img.width <= MAX_ICON_DIMENSION
+                and 16 <= img.height <= MAX_ICON_DIMENSION
+            ):
+                return None
+            return img.convert("RGBA")
+    except Exception:
+        return None
+
+
+def load_game_brand_icon(
+    *,
+    explicit_icon_path: Path | None = None,
+    fallback_ico_path: Path | None = None,
+    use_cache: bool = True,
+) -> Image.Image | None:
+    """加载战报品牌图标：显式路径 > 本地 xtlr.exe 图标 > 内置 stella_gacha.ico。"""
+    global _CACHED_GAME_ICON, _GAME_ICON_SEARCHED
+
+    if explicit_icon_path is not None:
+        if explicit_icon_path.suffix.lower() == ".exe":
+            return extract_icon_from_pe_readonly(explicit_icon_path)
+        return _load_image_file_icon(explicit_icon_path)
+
+    if use_cache and _GAME_ICON_SEARCHED:
+        if _CACHED_GAME_ICON is not None:
+            return _CACHED_GAME_ICON.copy()
+    else:
+        extracted: Image.Image | None = None
+        for exe_path in discover_local_game_executables():
+            extracted = extract_icon_from_pe_readonly(exe_path)
+            if extracted is not None:
+                break
+        if use_cache:
+            _CACHED_GAME_ICON = extracted
+            _GAME_ICON_SEARCHED = True
+        if extracted is not None:
+            return extracted.copy()
+
+    ico_path = fallback_ico_path or (get_app_paths().assets_dir / "stella_gacha.ico")
+    return _load_image_file_icon(ico_path)
+
+
+# -----------------------------------------------------------------------------
+# 字体与基础绘制工具
+# -----------------------------------------------------------------------------
 class FontRegistry:
-    """跨平台中文字体加载器（优先内置字体 -> Windows 微软雅黑/等线 -> 通用回退）。"""
+    """跨平台中文字体加载器（优先微软雅黑/等线 + Bahnschrift/Segoe UI 数字体）。"""
 
     def __init__(self, custom_font_dir: Path | None = None) -> None:
         self._regular_path = self._find_font(
@@ -116,12 +560,23 @@ class FontRegistry:
             self._find_font(
                 custom_font_dir,
                 candidates=[
-                    "segoeuib.ttf",
                     "bahnschrift.ttf",
+                    "segoeuib.ttf",
                     "arialbd.ttf",
                 ],
             )
             or self._bold_path
+        )
+        self._num_reg_path = (
+            self._find_font(
+                custom_font_dir,
+                candidates=[
+                    "segoeui.ttf",
+                    "bahnschrift.ttf",
+                    "arial.ttf",
+                ],
+            )
+            or self._regular_path
         )
         self._cache: dict[tuple[str, int], FontType] = {}
 
@@ -148,16 +603,18 @@ class FontRegistry:
                     return candidate
         return None
 
-    def get(self, style: Literal["regular", "bold", "num"], size: int) -> FontType:
+    def get(self, style: Literal["regular", "bold", "num", "num_reg"], size: int) -> FontType:
         key = (style, size)
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        path = (
-            self._bold_path
-            if style == "bold"
-            else (self._num_path if style == "num" else self._regular_path)
-        )
+        path_map = {
+            "regular": self._regular_path,
+            "bold": self._bold_path,
+            "num": self._num_path,
+            "num_reg": self._num_reg_path,
+        }
+        path = path_map[style]
         if path is not None:
             try:
                 font: FontType = ImageFont.truetype(str(path), size=size)
@@ -175,38 +632,36 @@ def _measure_text(draw: ImageDraw.ImageDraw, text: str, font: FontType) -> tuple
     return int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
 
 
-def _wrap_cjk_text(
+def _draw_text_anchored(
     draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
     text: str,
     font: FontType,
-    max_width: int,
-) -> list[str]:
-    """智能中英文混排折行：保留连续数字/英文词块完整，避免中文标点孤悬行首。"""
-    if not text:
-        return []
-    tokens = TOKEN_PATTERN.findall(text)
-    lines: list[str] = []
-    current = ""
+    fill: tuple[int, int, int, int],
+    *,
+    align_x: Literal["left", "center", "right"] = "left",
+    align_y: Literal["top", "center", "bottom"] = "top",
+) -> tuple[int, int]:
+    """用精确字形边界盒补偿绘制文字，消除不同字体的基线偏移。"""
+    b = draw.textbbox((0, 0), text, font=font)
+    w, h = b[2] - b[0], b[3] - b[1]
+    if align_x == "center":
+        px = x - w / 2.0 - b[0]
+    elif align_x == "right":
+        px = x - w - b[0]
+    else:
+        px = x - b[0]
 
-    for token in tokens:
-        if token == "\n":
-            lines.append(current.rstrip())
-            current = ""
-            continue
-        candidate = current + token
-        width, _ = _measure_text(draw, candidate, font)
-        if width <= max_width or not current:
-            current = candidate
-        elif len(token) == 1 and token in NO_START_CHARS:
-            # 避头标点贴附在当前行尾（少量超出不超过标点本身宽度）
-            current = candidate
-        else:
-            lines.append(current.rstrip())
-            current = token.lstrip() if token.strip() else ""
+    if align_y == "center":
+        py = y - h / 2.0 - b[1]
+    elif align_y == "bottom":
+        py = y - h - b[1]
+    else:
+        py = y - b[1]
 
-    if current:
-        lines.append(current.rstrip())
-    return lines
+    draw.text((px, py), text, font=font, fill=fill)
+    return int(w), int(h)
 
 
 def _truncate_text(
@@ -230,15 +685,15 @@ def _truncate_text(
 
 def _bar_gradient_for_pulls(
     pulls: int,
-) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int, int]]:
-    """按出金抽数返回 (渐变起点RGB, 渐变终点RGB, 文字高亮RGBA)。"""
+) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
+    """按出金抽数返回 (渐变起点RGB, 渐变终点RGB, 文字高亮RGB)。"""
     if pulls <= 30:
-        return (16, 185, 129), (52, 211, 153), COLOR_EMERALD
+        return (16, 185, 129), (52, 211, 153), (52, 211, 153)
     if pulls <= 60:
-        return (14, 165, 233), (96, 165, 250), COLOR_CYAN
+        return (14, 165, 233), (96, 165, 250), (86, 188, 248)
     if pulls <= 100:
-        return (245, 158, 11), (252, 211, 77), COLOR_AMBER
-    return (239, 68, 68), (244, 114, 182), COLOR_CRIMSON
+        return (245, 158, 11), (252, 211, 77), (250, 198, 72)
+    return (239, 68, 68), (244, 114, 182), (248, 113, 113)
 
 
 def _draw_rounded_alpha_rect(
@@ -250,104 +705,18 @@ def _draw_rounded_alpha_rect(
     outline: tuple[int, int, int, int] | None = None,
     width: int = 1,
 ) -> None:
-    """使用独立透明层 + alpha_composite 绘制真正半透明的圆角矩形。"""
     x1, y1, x2, y2 = box
-    w, h = max(1, x2 - x1 + 1), max(1, y2 - y1 + 1)
-    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    w, h = max(1, x2 - x1), max(1, y2 - y1)
+    overlay = Image.new("RGBA", (w + 2, h + 2), (0, 0, 0, 0))
     odraw = ImageDraw.Draw(overlay)
     odraw.rounded_rectangle(
-        (0, 0, w - 1, h - 1),
+        (0, 0, w, h),
         radius=radius,
         fill=fill,
         outline=outline,
         width=width,
     )
     canvas.alpha_composite(overlay, (x1, y1))
-
-
-def _create_starlight_backdrop(
-    width: int,
-    height: int,
-    theme: GradeTheme,
-) -> Image.Image:
-    """绘制深空蓝紫渐变 + 柔和星云极光辉光 + 微星尘背景。"""
-    y = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
-    top = np.array(COLOR_BG_TOP, dtype=np.float32)
-    mid = np.array(COLOR_BG_MID, dtype=np.float32)
-    bot = np.array(COLOR_BG_BOTTOM, dtype=np.float32)
-
-    upper = np.clip(y / 0.45, 0.0, 1.0)
-    lower = np.clip((y - 0.45) / 0.55, 0.0, 1.0)
-    rgb = np.where(
-        y <= 0.45,
-        top * (1.0 - upper) + mid * upper,
-        mid * (1.0 - lower) + bot * lower,
-    )
-    rgb_grid = np.broadcast_to(rgb[:, None, :], (height, width, 3)).astype(np.uint8)
-    base = Image.fromarray(rgb_grid).convert("RGBA")
-
-    # 柔和极光辉光层
-    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    gdraw.ellipse((width - 420, -140, width + 180, 420), fill=(*theme.primary, 66))
-    gdraw.ellipse((-160, -80, 420, 440), fill=(109, 74, 255, 62))
-    gdraw.ellipse(
-        (-180, int(height * 0.42), 340, int(height * 0.42) + 460),
-        fill=(56, 189, 248, 36),
-    )
-    gdraw.ellipse(
-        (width - 360, height - 420, width + 140, height + 80),
-        fill=(*theme.secondary, 44),
-    )
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=96))
-    base = Image.alpha_composite(base, glow)
-
-    # 细腻微星尘与四角星芒点缀
-    stars_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(stars_layer)
-    rng = np.random.default_rng(778899)
-    num_dots = max(65, height // 24)
-    xs = rng.integers(24, width - 24, size=num_dots)
-    ys = rng.integers(24, height - 24, size=num_dots)
-    radii = rng.choice([1, 1, 1, 2], size=num_dots)
-    alphas = rng.integers(38, 125, size=num_dots)
-    for sx, sy, sr, sa in zip(xs, ys, radii, alphas, strict=True):
-        sdraw.ellipse(
-            (int(sx - sr), int(sy - sr), int(sx + sr), int(sy + sr)),
-            fill=(224, 232, 255, int(sa)),
-        )
-
-    # 边角留白区精致星芒装饰（避开卡片文字区）
-    sparkle_coords = [
-        (width - 28, 122, 10, (*theme.primary, 175)),
-        (66, 146, 9, (196, 181, 253, 130)),
-        (width - 26, int(height * 0.48), 9, (125, 211, 252, 125)),
-        (26, height - 86, 10, (*theme.primary, 140)),
-    ]
-    for cx, cy, sz, col in sparkle_coords:
-        _draw_four_point_star(stars_layer, cx, cy, sz, col)
-
-    # 海报外框细线与四角星金折角装饰
-    sdraw.rounded_rectangle(
-        (14, 14, width - 15, height - 15),
-        radius=28,
-        outline=(176, 196, 255, 36),
-        width=1,
-    )
-    corner_len = 26
-    corner_col = (*theme.primary, 165)
-    right_edge = width - 15
-    bot_edge = height - 15
-    sdraw.line((14, 14, 14, 14 + corner_len), fill=corner_col, width=2)
-    sdraw.line((14, 14, 14 + corner_len, 14), fill=corner_col, width=2)
-    sdraw.line((right_edge - corner_len, 14, right_edge, 14), fill=corner_col, width=2)
-    sdraw.line((right_edge, 14, right_edge, 14 + corner_len), fill=corner_col, width=2)
-    sdraw.line((14, bot_edge - corner_len, 14, bot_edge), fill=corner_col, width=2)
-    sdraw.line((14, bot_edge, 14 + corner_len, bot_edge), fill=corner_col, width=2)
-    sdraw.line((right_edge - corner_len, bot_edge, right_edge, bot_edge), fill=corner_col, width=2)
-    sdraw.line((right_edge, bot_edge - corner_len, right_edge, bot_edge), fill=corner_col, width=2)
-
-    return Image.alpha_composite(base, stars_layer)
 
 
 def _draw_four_point_star(
@@ -357,304 +726,22 @@ def _draw_four_point_star(
     size: int,
     color: tuple[int, int, int, int],
 ) -> None:
-    """2x 超采样绘制锐利四角星芒矢量图标（绝不依赖字体字形）。"""
-    scale = 2
-    box = size * 2 + 6
-    hi = Image.new("RGBA", (box * scale, box * scale), (0, 0, 0, 0))
-    hdraw = ImageDraw.Draw(hi)
-    mid = (box * scale) / 2.0
-    outer = size * scale
-    inner = max(2.0, outer * 0.25)
+    d = ImageDraw.Draw(canvas)
+    inner = max(2.0, size * 0.24)
     pts = [
-        (mid, mid - outer),
-        (mid + inner, mid - inner),
-        (mid + outer, mid),
-        (mid + inner, mid + inner),
-        (mid, mid + outer),
-        (mid - inner, mid + inner),
-        (mid - outer, mid),
-        (mid - inner, mid - inner),
+        (cx, cy - size),
+        (cx + inner, cy - inner),
+        (cx + size, cy),
+        (cx + inner, cy + inner),
+        (cx, cy + size),
+        (cx - inner, cy + inner),
+        (cx - size, cy),
+        (cx - inner, cy - inner),
     ]
-    hdraw.polygon(pts, fill=color)
-    lo = hi.resize((box, box), Image.Resampling.LANCZOS)
-    canvas.alpha_composite(lo, (cx - box // 2, cy - box // 2))
+    d.polygon(pts, fill=color)
 
 
-def _draw_section_heading(
-    canvas: Image.Image,
-    draw: ImageDraw.ImageDraw,
-    x: int,
-    y: int,
-    title: str,
-    font: FontType,
-    *,
-    star_color: tuple[int, int, int, int],
-    text_color: tuple[int, int, int, int] = COLOR_TEXT_PRIMARY,
-) -> None:
-    """绘制带矢量四角星芒图标的精致区块标题。"""
-    _, th = _measure_text(draw, title, font)
-    _draw_four_point_star(canvas, x + 9, y + th // 2 + 3, 9, star_color)
-    draw.text((x + 26, y), title, font=font, fill=text_color)
-
-
-def _draw_glass_card(
-    canvas: Image.Image,
-    box: tuple[int, int, int, int],
-    *,
-    radius: int = CARD_RADIUS,
-    fill: tuple[int, int, int, int] = COLOR_CARD_FILL,
-    border: tuple[int, int, int, int] = COLOR_CARD_BORDER,
-    accent_tint: tuple[int, int, int] | None = None,
-) -> None:
-    """绘制带投影、半透明玻璃质感表面与顶部高光的精致卡片。"""
-    x1, y1, x2, y2 = box
-    w, h = x2 - x1, y2 - y1
-    pad = 16
-
-    shadow = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(shadow)
-    sdraw.rounded_rectangle(
-        (pad, pad + 6, pad + w, pad + h + 6),
-        radius=radius,
-        fill=(4, 6, 18, 128),
-    )
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=8))
-
-    card = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
-    cdraw = ImageDraw.Draw(card)
-    cdraw.rounded_rectangle(
-        (pad, pad, pad + w, pad + h),
-        radius=radius,
-        fill=fill,
-        outline=border,
-        width=2,
-    )
-
-    if accent_tint is not None:
-        wash = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        wdraw = ImageDraw.Draw(wash)
-        wdraw.ellipse((-60, -80, int(w * 0.54), h + 40), fill=(*accent_tint, 38))
-        wash = wash.filter(ImageFilter.GaussianBlur(radius=42))
-        mask = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=255)
-        tinted = Image.new("RGBA", (w + pad * 2, h + pad * 2), (0, 0, 0, 0))
-        tinted.paste(wash, (pad, pad), mask)
-        card = Image.alpha_composite(card, tinted)
-        cdraw = ImageDraw.Draw(card)
-        cdraw.rounded_rectangle(
-            (pad, pad, pad + w, pad + h),
-            radius=radius,
-            outline=(*accent_tint, 118),
-            width=2,
-        )
-
-    cdraw.line(
-        (pad + radius, pad + 2, pad + w - radius, pad + 2),
-        fill=COLOR_CARD_HIGHLIGHT,
-        width=1,
-    )
-
-    combined = Image.alpha_composite(shadow, card)
-    canvas.alpha_composite(combined, (x1 - pad, y1 - pad))
-
-
-def _draw_pill(
-    canvas: Image.Image,
-    draw: ImageDraw.ImageDraw,
-    x: int,
-    y: int,
-    text: str,
-    font: FontType,
-    *,
-    bg: tuple[int, int, int, int],
-    fg: tuple[int, int, int, int],
-    outline: tuple[int, int, int, int] | None = None,
-    pad_x: int = 12,
-    pad_y: int = 5,
-    min_width: int = 0,
-) -> tuple[int, int]:
-    """通过真实 Alpha 合成绘制通透发光的圆角胶囊标签，返回 (width, height)。"""
-    tw, th = _measure_text(draw, text, font)
-    pw = max(min_width, tw + pad_x * 2)
-    ph = th + pad_y * 2 + 2
-    _draw_rounded_alpha_rect(
-        canvas,
-        (x, y, x + pw, y + ph),
-        radius=ph // 2,
-        fill=bg,
-        outline=outline,
-        width=1 if outline else 0,
-    )
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tx = x + (pw - (bbox[2] - bbox[0])) // 2 - bbox[0]
-    ty = y + (ph - (bbox[3] - bbox[1])) // 2 - bbox[1]
-    draw.text((tx, ty), text, font=font, fill=fg)
-    return pw, ph
-
-
-def _render_grade_crest(
-    grade: str,
-    theme: GradeTheme,
-    fonts: FontRegistry,
-    size: int = 164,
-) -> Image.Image:
-    """2x 超采样绘制星辉八边形血统评级徽章。"""
-    scale = 2
-    s = size * scale
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    cx = cy = s / 2.0
-
-    glow = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    gdraw.ellipse((s * 0.14, s * 0.14, s * 0.86, s * 0.86), fill=(*theme.primary, 96))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=22))
-    img = Image.alpha_composite(img, glow)
-
-    draw = ImageDraw.Draw(img)
-
-    def octagon(radius: float) -> list[tuple[float, float]]:
-        pts: list[tuple[float, float]] = []
-        for i in range(8):
-            angle = math.radians(22.5 + i * 45.0)
-            pts.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
-        return pts
-
-    draw.polygon(
-        octagon(s * 0.43), fill=(18, 23, 52, 242), outline=(*theme.primary, 228), width=5
-    )
-    draw.polygon(
-        octagon(s * 0.365), fill=(26, 33, 72, 245), outline=(*theme.secondary, 165), width=3
-    )
-
-    for dy in (-s * 0.285, s * 0.285):
-        draw.ellipse((cx - 5, cy + dy - 5, cx + 5, cy + dy + 5), fill=(*theme.primary, 230))
-
-    grade_font_size = 96 if len(grade) <= 1 else 82
-    gfont = fonts.get("num", grade_font_size)
-    bbox = draw.textbbox((0, 0), grade, font=gfont)
-    gw, gh = bbox[2] - bbox[0], bbox[3] - bbox[1]
-    gx = cx - gw / 2 - bbox[0]
-    gy = cy - gh / 2 - bbox[1] - 10
-    draw.text((gx, gy + 4), grade, font=gfont, fill=(0, 0, 0, 130))
-    draw.text((gx, gy), grade, font=gfont, fill=(*theme.primary, 255))
-
-    rfont = fonts.get("num", 20)
-    rtext = "RANK"
-    rb = draw.textbbox((0, 0), rtext, font=rfont)
-    rx = cx - (rb[2] - rb[0]) / 2 - rb[0]
-    ry = cy + s * 0.165 - rb[1]
-    draw.text((rx, ry), rtext, font=rfont, fill=(210, 220, 255, 205))
-
-    return img.resize((size, size), Image.Resampling.LANCZOS)
-
-
-def _render_radar_chart(
-    report: LuckReport,
-    theme: GradeTheme,
-    fonts: FontRegistry,
-    width: int = 454,
-    height: int = 290,
-) -> Image.Image:
-    """2x 超采样绘制四维欧气雷达图，抗锯齿丝滑且标签零裁切。"""
-    scale = 2
-    sw, sh = width * scale, height * scale
-    img = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    cx = sw / 2.0
-    cy = sh / 2.0 + 4.0
-    max_r = min(sw, sh) * 0.325
-
-    dims = report.dimensions
-    axes: list[tuple[str, float, float]] = [
-        ("出金频率", dims.gold_frequency, -90.0),
-        ("定向不歪", dims.rate_up_accuracy, 0.0),
-        ("避保底力", dims.pity_avoidance, 90.0),
-        ("紫光手气", dims.four_star_luck, 180.0),
-    ]
-
-    # 同心菱形刻度环（25 / 50 / 75 / 100）
-    grid_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(grid_layer)
-    for frac in (0.25, 0.50, 0.75, 1.0):
-        r = max_r * frac
-        ring_pts = [
-            (cx + r * math.cos(math.radians(deg)), cy + r * math.sin(math.radians(deg)))
-            for _, _, deg in axes
-        ]
-        fill_col = (255, 255, 255, 12) if frac == 1.0 else None
-        outline_col = (156, 178, 248, 92 if frac == 1.0 else 52)
-        gdraw.polygon(ring_pts, fill=fill_col, outline=outline_col, width=2)
-
-    for _, _, deg in axes:
-        ex = cx + max_r * math.cos(math.radians(deg))
-        ey = cy + max_r * math.sin(math.radians(deg))
-        gdraw.line((cx, cy, ex, ey), fill=(156, 178, 248, 65), width=2)
-
-    img = Image.alpha_composite(img, grid_layer)
-
-    # 数据多边形
-    data_pts: list[tuple[float, float]] = []
-    for _, val, deg in axes:
-        ratio = max(0.08, min(1.0, val / 100.0))
-        r = max_r * ratio
-        rad = math.radians(deg)
-        data_pts.append((cx + r * math.cos(rad), cy + r * math.sin(rad)))
-
-    poly_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-    pdraw = ImageDraw.Draw(poly_layer)
-    pdraw.polygon(data_pts, fill=(*theme.primary, 94))
-    closed = [*data_pts, data_pts[0]]
-    pdraw.line(closed, fill=(*theme.primary, 248), width=5, joint="curve")
-    for px, py in data_pts:
-        pdraw.ellipse((px - 12, py - 12, px + 12, py + 12), fill=(*theme.primary, 96))
-        pdraw.ellipse((px - 6, py - 6, px + 6, py + 6), fill=(255, 255, 255, 255))
-    pdraw.ellipse((cx - 4, cy - 4, cx + 4, cy + 4), fill=(224, 232, 255, 175))
-    img = Image.alpha_composite(img, poly_layer)
-
-    draw = ImageDraw.Draw(img)
-    # 50 分基准刻度微字
-    tick_font = fonts.get("num", 16)
-    draw.text((cx + 8, cy - max_r * 0.50 - 16), "50", font=tick_font, fill=(148, 168, 230, 150))
-
-    # 四角中文维度标题 + 分数
-    label_font = fonts.get("bold", 26)
-    score_font = fonts.get("num", 26)
-    for label, val, deg in axes:
-        val_text = f"{val:.1f}"
-        lb = draw.textbbox((0, 0), label, font=label_font)
-        lw, lh = lb[2] - lb[0], lb[3] - lb[1]
-        sb = draw.textbbox((0, 0), val_text, font=score_font)
-        sw_t, sh_t = sb[2] - sb[0], sb[3] - sb[1]
-
-        if deg == -90.0:  # 上
-            lx = cx - lw / 2 - lb[0]
-            ly = cy - max_r - lh - sh_t - 22 - lb[1]
-            sx = cx - sw_t / 2 - sb[0]
-            sy = cy - max_r - sh_t - 12 - sb[1]
-        elif deg == 90.0:  # 下
-            lx = cx - lw / 2 - lb[0]
-            ly = cy + max_r + 14 - lb[1]
-            sx = cx - sw_t / 2 - sb[0]
-            sy = cy + max_r + lh + 24 - sb[1]
-        elif deg == 0.0:  # 右
-            lx = cx + max_r + 22 - lb[0]
-            ly = cy - lh - 4 - lb[1]
-            sx = cx + max_r + 22 - sb[0]
-            sy = cy + 6 - sb[1]
-        else:  # 左
-            lx = cx - max_r - 22 - lw - lb[0]
-            ly = cy - lh - 4 - lb[1]
-            sx = cx - max_r - 22 - sw_t - sb[0]
-            sy = cy + 6 - sb[1]
-
-        draw.text((lx, ly), label, font=label_font, fill=COLOR_TEXT_PRIMARY)
-        draw.text((sx, sy), val_text, font=score_font, fill=(*theme.primary, 255))
-
-    return img.resize((width, height), Image.Resampling.LANCZOS)
-
-
-def _draw_progress_bar(
+def _draw_gradient_bar(
     canvas: Image.Image,
     x: int,
     y: int,
@@ -663,16 +750,18 @@ def _draw_progress_bar(
     ratio: float,
     start_color: tuple[int, int, int],
     end_color: tuple[int, int, int],
+    *,
+    track_fill: tuple[int, int, int, int] = (13, 17, 36, 215),
+    track_outline: tuple[int, int, int, int] | None = None,
 ) -> None:
-    """绘制带真实渐变色与半透明轨道的圆角进度条。"""
     r = height // 2
     _draw_rounded_alpha_rect(
         canvas,
         (x, y, x + width, y + height),
         radius=r,
-        fill=(12, 16, 38, 220),
-        outline=(140, 160, 235, 58),
-        width=1,
+        fill=track_fill,
+        outline=track_outline,
+        width=1 if track_outline else 0,
     )
     clamped = max(0.0, min(1.0, ratio))
     fill_w = round(width * clamped)
@@ -683,8 +772,7 @@ def _draw_progress_bar(
     t = np.linspace(0.0, 1.0, fill_w, dtype=np.float32)[None, :, None]
     c0 = np.array(start_color, dtype=np.float32)[None, None, :]
     c1 = np.array(end_color, dtype=np.float32)[None, None, :]
-    grad_rgb = (c0 * (1.0 - t) + c1 * t).astype(np.uint8)
-    grad_rgb = np.broadcast_to(grad_rgb, (height, fill_w, 3))
+    grad_rgb = np.broadcast_to((c0 * (1.0 - t) + c1 * t).astype(np.uint8), (height, fill_w, 3))
     bar_img = Image.fromarray(grad_rgb).convert("RGBA")
 
     mask = Image.new("L", (fill_w, height), 0)
@@ -693,17 +781,270 @@ def _draw_progress_bar(
     canvas.alpha_composite(bar_img, (x, y))
 
 
+def _paste_brand_icon(
+    canvas: Image.Image,
+    icon_img: Image.Image | None,
+    x: int,
+    y: int,
+    size: int,
+    radius: int,
+    theme: GradeTheme,
+    scale: int,
+) -> None:
+    """绘制带星辉柔光与玻璃描边的游戏图标（无图标时回退为内置矢量星芒徽标）。"""
+    pad = max(16, size // 5)
+    glow = Image.new("RGBA", (size + pad * 2, size + pad * 2), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).rounded_rectangle(
+        (pad - 2, pad - 2, pad + size + 2, pad + size + 2),
+        radius=radius + 2,
+        fill=(*theme.primary, 65),
+    )
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=pad * 0.55))
+    canvas.alpha_composite(glow, (x - pad, y - pad))
+
+    shadow = Image.new("RGBA", (size + pad * 2, size + pad * 2), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        (pad, pad + 6, pad + size, pad + size + 6),
+        radius=radius,
+        fill=(6, 10, 22, 95),
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=pad * 0.4))
+    canvas.alpha_composite(shadow, (x - pad, y - pad))
+
+    if icon_img is not None:
+        resized = icon_img.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, size - 1, size - 1), radius=radius, fill=255)
+        clipped = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        clipped.paste(resized, (0, 0), mask)
+        canvas.alpha_composite(clipped, (x, y))
+    else:
+        _draw_rounded_alpha_rect(
+            canvas,
+            (x, y, x + size, y + size),
+            radius=radius,
+            fill=(26, 33, 70, 255),
+        )
+        _draw_four_point_star(
+            canvas,
+            x + size // 2,
+            y + size // 2,
+            int(size * 0.34),
+            (*theme.primary, 255),
+        )
+
+    _draw_rounded_alpha_rect(
+        canvas,
+        (x, y, x + size, y + size),
+        radius=radius,
+        outline=(*theme.primary, 175),
+        width=2 * scale,
+    )
+
+
+def _create_starlight_backdrop(
+    width: int, height: int, theme: GradeTheme, scale: int
+) -> Image.Image:
+    """绘制深空星夜渐变 + 克制双色星云柔光 + 微星点底图。"""
+    sw, sh = width * scale, height * scale
+    yl = np.linspace(0.0, 1.0, sh, dtype=np.float32)[:, None]
+    c_top = np.array([11, 14, 28], dtype=np.float32)
+    c_mid = np.array([17, 22, 46], dtype=np.float32)
+    c_bot = np.array([11, 15, 30], dtype=np.float32)
+    rgb = np.where(
+        yl <= 0.45,
+        c_top * (1.0 - yl / 0.45) + c_mid * (yl / 0.45),
+        c_mid * (1.0 - (yl - 0.45) / 0.55) + c_bot * ((yl - 0.45) / 0.55),
+    ).astype(np.uint8)
+    base = Image.fromarray(np.broadcast_to(rgb[:, None, :], (sh, sw, 3))).convert("RGBA")
+
+    glow = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((-100 * scale, -100 * scale, 420 * scale, 340 * scale), fill=(*theme.primary, 48))
+    gd.ellipse(
+        ((width - 360) * scale, -80 * scale, (width + 120) * scale, 340 * scale),
+        fill=(*theme.secondary, 40),
+    )
+    gd.ellipse(
+        (
+            (width - 340) * scale,
+            (height - 360) * scale,
+            (width + 100) * scale,
+            (height + 80) * scale,
+        ),
+        fill=(*theme.primary, 26),
+    )
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=92 * scale))
+    base = Image.alpha_composite(base, glow)
+
+    stars = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(stars)
+    rng = np.random.default_rng(2026)
+    num_stars = max(36, height // 24)
+    xs = rng.integers(24 * scale, (width - 24) * scale, size=num_stars)
+    ys = rng.integers(24 * scale, (height - 24) * scale, size=num_stars)
+    rs = rng.choice([1 * scale, 1 * scale, 2 * scale], size=num_stars)
+    alphas = rng.integers(32, 96, size=num_stars)
+    for sx, sy, sr, sa in zip(xs, ys, rs, alphas, strict=True):
+        sd.ellipse(
+            (int(sx - sr), int(sy - sr), int(sx + sr), int(sy + sr)),
+            fill=(224, 234, 255, int(sa)),
+        )
+    _draw_four_point_star(
+        stars, (width - 24) * scale, 110 * scale, 8 * scale, (*theme.primary, 170)
+    )
+    _draw_four_point_star(
+        stars, 24 * scale, (height - 72) * scale, 8 * scale, (*theme.secondary, 150)
+    )
+    return Image.alpha_composite(base, stars)
+
+
+def _draw_mini_radar(
+    canvas: Image.Image,
+    cx: int,
+    cy: int,
+    max_r: int,
+    report: LuckReport,
+    theme: GradeTheme,
+    fonts: FontRegistry,
+    scale: int,
+) -> None:
+    """绘制紧凑精致的四维星辉雷达图。"""
+    dims = report.dimensions
+    axes = (
+        ("出金", dims.gold_frequency, -90.0),
+        ("不歪", dims.rate_up_accuracy, 0.0),
+        ("避保底", dims.pity_avoidance, 90.0),
+        ("四星", dims.four_star_luck, 180.0),
+    )
+    grid = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    gd = ImageDraw.Draw(grid)
+    for frac in (0.33, 0.66, 1.0):
+        r = max_r * frac
+        pts = [
+            (cx + r * math.cos(math.radians(a)), cy + r * math.sin(math.radians(a)))
+            for _, _, a in axes
+        ]
+        fill_col = (255, 255, 255, 10) if frac == 1.0 else None
+        out_col = (148, 172, 240, 78 if frac == 1.0 else 38)
+        gd.polygon(pts, fill=fill_col, outline=out_col, width=1 * scale)
+
+    for _, _, a in axes:
+        ex = cx + max_r * math.cos(math.radians(a))
+        ey = cy + max_r * math.sin(math.radians(a))
+        gd.line((cx, cy, ex, ey), fill=(148, 172, 240, 48), width=1 * scale)
+
+    data_pts = []
+    for _, val, a in axes:
+        r = max_r * max(0.12, min(1.0, val / 100.0))
+        data_pts.append((cx + r * math.cos(math.radians(a)), cy + r * math.sin(math.radians(a))))
+
+    gd.polygon(data_pts, fill=(*theme.primary, 74))
+    gd.line([*data_pts, data_pts[0]], fill=(*theme.primary, 240), width=2 * scale, joint="curve")
+    for px, py in data_pts:
+        gd.ellipse(
+            (px - 5 * scale, py - 5 * scale, px + 5 * scale, py + 5 * scale),
+            fill=(*theme.primary, 255),
+        )
+        gd.ellipse(
+            (px - 2 * scale, py - 2 * scale, px + 2 * scale, py + 2 * scale),
+            fill=(255, 255, 255, 255),
+        )
+    canvas.alpha_composite(grid)
+
+    draw = ImageDraw.Draw(canvas)
+    lfont = fonts.get("bold", 13 * scale)
+    sfont = fonts.get("num", 14 * scale)
+    lcol = (218, 226, 246, 255)
+    scol = (*theme.primary, 255)
+
+    for label, val, deg in axes:
+        val_s = f"{val:.0f}"
+        if deg == -90.0:
+            _draw_text_anchored(
+                draw,
+                cx,
+                cy - max_r - 28 * scale,
+                label,
+                lfont,
+                lcol,
+                align_x="center",
+                align_y="center",
+            )
+            _draw_text_anchored(
+                draw,
+                cx,
+                cy - max_r - 12 * scale,
+                val_s,
+                sfont,
+                scol,
+                align_x="center",
+                align_y="center",
+            )
+        elif deg == 90.0:
+            _draw_text_anchored(
+                draw,
+                cx,
+                cy + max_r + 14 * scale,
+                label,
+                lfont,
+                lcol,
+                align_x="center",
+                align_y="center",
+            )
+            _draw_text_anchored(
+                draw,
+                cx,
+                cy + max_r + 30 * scale,
+                val_s,
+                sfont,
+                scol,
+                align_x="center",
+                align_y="center",
+            )
+        elif deg == 0.0:
+            _draw_text_anchored(
+                draw, cx + max_r + 14 * scale, cy - 8 * scale, label, lfont, lcol, align_y="center"
+            )
+            _draw_text_anchored(
+                draw, cx + max_r + 14 * scale, cy + 9 * scale, val_s, sfont, scol, align_y="center"
+            )
+        else:
+            _draw_text_anchored(
+                draw,
+                cx - max_r - 14 * scale,
+                cy - 8 * scale,
+                label,
+                lfont,
+                lcol,
+                align_x="right",
+                align_y="center",
+            )
+            _draw_text_anchored(
+                draw,
+                cx - max_r - 14 * scale,
+                cy + 9 * scale,
+                val_s,
+                sfont,
+                scol,
+                align_x="right",
+                align_y="center",
+            )
+
+
 class ShareCardRenderer:
-    """生成高清星辉暗夜风 PNG 抽卡欧非战报长图。"""
+    """生成高清星夜玻璃 Bento 风 PNG 抽卡战报图（少文字、高质感、内嵌 xtlr 游戏图标）。"""
 
     def __init__(
         self,
         *,
         custom_font_dir: Path | None = None,
         max_five_star_rows: int = 16,
+        game_icon_path: Path | None = None,
     ) -> None:
         self.fonts = FontRegistry(custom_font_dir)
         self.max_five_star_rows = max_five_star_rows
+        self.game_icon_path = game_icon_path
 
     def render(
         self,
@@ -713,7 +1054,8 @@ class ShareCardRenderer:
         generated_at: str | None = None,
         hide_uid: bool = False,
     ) -> Image.Image:
-        """渲染战报为 RGBA Pillow Image 对象（支持 hide_uid 隐私打码模式）。"""
+        """渲染战报为 1080px 宽 RGBA Pillow Image（2x 超采样抗锯齿）。"""
+        s = RENDER_SCALE
         theme = GRADE_THEMES.get(report.grade, GRADE_THEMES["-"])
         timestamp = generated_at or datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -724,87 +1066,40 @@ class ShareCardRenderer:
         visible_five_stars = all_five_stars[: self.max_five_star_rows]
         hidden_count = max(0, len(all_five_stars) - len(visible_five_stars))
 
-        # 预测量动态文本高度（保证绝不裁切或溢出）
-        scratch = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-        quote_font = self.fonts.get("regular", 18)
-        body_font = self.fonts.get("regular", 17)
+        hero_h = 138
+        kpi_h = 104
+        mid_h = 268
+        row_h = 44
+        seq_rows_h = len(visible_five_stars) * row_h if visible_five_stars else 58
+        seq_h = 74 + seq_rows_h + (28 if hidden_count > 0 else 10)
+        footer_h = 42
+        gap = 18
 
-        summary_lines = _wrap_cjk_text(
-            scratch, report.summary_comment, quote_font, CONTENT_WIDTH - 96
-        )
-        summary_h = max(1, len(summary_lines)) * 27 + 26
-
-        col_text_w = (CONTENT_WIDTH - 24) // 2 - 74
-        highlight_wrapped = [
-            _wrap_cjk_text(scratch, item, body_font, col_text_w) for item in report.highlights
-        ]
-        advice_wrapped = [
-            _wrap_cjk_text(scratch, item, body_font, col_text_w) for item in report.pity_advice
-        ]
-
-        def calc_bullet_height(blocks: list[list[str]]) -> int:
-            return sum(len(lines) * 26 + 12 for lines in blocks) if blocks else 32
-
-        diag_inner_h = max(
-            calc_bullet_height(highlight_wrapped),
-            calc_bullet_height(advice_wrapped),
-        )
-
-        header_h = 98
-        hero_h = 208 + summary_h
-        kpi_h = 124
-        mid_row_h = 358
-        seq_rows_h = max(1, len(visible_five_stars)) * 46 if visible_five_stars else 64
-        seq_h = 84 + seq_rows_h + (36 if hidden_count > 0 else 10)
-        diag_h = 74 + diag_inner_h + 16
-        footer_h = 74
-
-        gap = 24
-        total_height = (
-            32
-            + header_h
-            + 16
-            + hero_h
-            + gap
-            + kpi_h
-            + gap
-            + mid_row_h
-            + gap
-            + seq_h
-            + gap
-            + diag_h
-            + 20
-            + footer_h
-        )
-
-        canvas = _create_starlight_backdrop(CANVAS_WIDTH, total_height, theme)
+        total_height = 34 + hero_h + gap + kpi_h + gap + mid_h + gap + seq_h + 16 + footer_h
+        canvas = _create_starlight_backdrop(CANVAS_WIDTH, total_height, theme, s)
         draw = ImageDraw.Draw(canvas)
 
-        y = 32
-        self._draw_header(canvas, draw, y, theme, account, timestamp, hide_uid=hide_uid)
-        y += header_h + 16
+        brand_icon = load_game_brand_icon(explicit_icon_path=self.game_icon_path)
 
-        self._draw_hero_card(canvas, draw, y, hero_h, report, theme, summary_lines)
-        y += hero_h + gap
+        y = 34 * s
+        self._draw_hero_card(
+            canvas, draw, y, hero_h, report, theme, account, brand_icon, hide_uid=hide_uid
+        )
+        y += (hero_h + gap) * s
 
         self._draw_kpi_strip(canvas, draw, y, kpi_h, report, theme)
-        y += kpi_h + gap
+        y += (kpi_h + gap) * s
 
-        self._draw_mid_analytics_row(canvas, draw, y, mid_row_h, report, theme)
-        y += mid_row_h + gap
+        self._draw_mid_row(canvas, draw, y, mid_h, report, theme)
+        y += (mid_h + gap) * s
 
-        self._draw_five_star_sequence(
-            canvas, draw, y, seq_h, visible_five_stars, hidden_count, report, theme
+        self._draw_five_star_list(
+            canvas, draw, y, seq_h, row_h, visible_five_stars, hidden_count, report, theme
         )
-        y += seq_h + gap
+        y += (seq_h + 16) * s
 
-        self._draw_diagnostics_row(
-            canvas, draw, y, diag_h, highlight_wrapped, advice_wrapped, theme
-        )
-        y += diag_h + 20
-
-        self._draw_footer(draw, y, report)
-        return canvas
+        self._draw_footer(draw, y, timestamp)
+        return canvas.resize((CANVAS_WIDTH, total_height), Image.Resampling.LANCZOS)
 
     @staticmethod
     def save_image(image: Image.Image, output_path: Path | str) -> Path:
@@ -835,65 +1130,32 @@ class ShareCardRenderer:
     # -------------------------------------------------------------------------
     # 各区域精细绘制
     # -------------------------------------------------------------------------
-
-    def _draw_header(
+    def _draw_glass_card(
         self,
         canvas: Image.Image,
         draw: ImageDraw.ImageDraw,
-        y: int,
-        theme: GradeTheme,
-        account: Account | None,
-        timestamp: str,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
         *,
-        hide_uid: bool = False,
+        radius: int = 20,
+        accent_border: tuple[int, int, int] | None = None,
     ) -> None:
-        _draw_four_point_star(canvas, MARGIN_X + 24, y + 36, 22, (*theme.primary, 255))
-        _draw_four_point_star(canvas, MARGIN_X + 44, y + 18, 9, (255, 255, 255, 220))
-
-        title_font = self.fonts.get("bold", 34)
-        sub_font = self.fonts.get("num", 14)
-        draw.text(
-            (MARGIN_X + 62, y + 10),
-            "星塔旅人 · 抽卡欧非鉴定战报",
-            font=title_font,
-            fill=COLOR_TEXT_PRIMARY,
-        )
-        draw.text(
-            (MARGIN_X + 64, y + 56),
-            "STELLA SORA  ·  LOCAL GACHA LUCK REPORT",
-            font=sub_font,
-            fill=(*theme.primary, 225),
-        )
-
-        nickname = account.nickname if account is not None else "星塔旅人档案"
-        if account is not None:
-            uid_display = "UID 已隐藏" if hide_uid else f"UID {account.uid}"
-            uid_label = f"{uid_display} · {REGION_LABELS[account.region]}"
-        else:
-            uid_label = "本地分析档案"
-        name_font = self.fonts.get("bold", 19)
-        meta_font = self.fonts.get("regular", 14)
-        meta_raw = f"{uid_label}  |  {timestamp}"
-        max_box_w = 400
-        inner_max = max_box_w - 40
-        nickname_clean = _truncate_text(draw, nickname, name_font, inner_max)
-        meta_clean = _truncate_text(draw, meta_raw, meta_font, inner_max)
-        nw, _ = _measure_text(draw, nickname_clean, name_font)
-        mw, _ = _measure_text(draw, meta_clean, meta_font)
-        box_w = min(max_box_w, max(260, max(nw, mw) + 40))
-        box_x = CANVAS_WIDTH - MARGIN_X - box_w
-        _draw_glass_card(
+        s = RENDER_SCALE
+        bd = (*accent_border, 118) if accent_border is not None else COLOR_CARD_BORDER
+        _draw_rounded_alpha_rect(
             canvas,
-            (box_x, y + 8, CANVAS_WIDTH - MARGIN_X, y + 82),
-            radius=16,
-            fill=(24, 31, 66, 214),
+            (x1, y1, x2, y2),
+            radius=radius * s,
+            fill=COLOR_CARD_BG,
+            outline=bd,
+            width=1 * s,
         )
-        draw.text((box_x + 20, y + 18), nickname_clean, font=name_font, fill=COLOR_TEXT_PRIMARY)
-        draw.text(
-            (box_x + 20, y + 48),
-            meta_clean,
-            font=meta_font,
-            fill=COLOR_TEXT_SECONDARY,
+        draw.line(
+            (x1 + radius * s, y1 + 1 * s, x2 - radius * s, y1 + 1 * s),
+            fill=(255, 255, 255, 44),
+            width=1 * s,
         )
 
     def _draw_hero_card(
@@ -904,97 +1166,119 @@ class ShareCardRenderer:
         height: int,
         report: LuckReport,
         theme: GradeTheme,
-        summary_lines: list[str],
+        account: Account | None,
+        brand_icon: Image.Image | None,
+        *,
+        hide_uid: bool = False,
     ) -> None:
-        _draw_glass_card(
+        s = RENDER_SCALE
+        x1, x2 = MARGIN_X * s, (CANVAS_WIDTH - MARGIN_X) * s
+        self._draw_glass_card(
+            canvas, draw, x1, y, x2, y + height * s, radius=22, accent_border=theme.primary
+        )
+
+        # 左：xtlr 游戏图标（零头像占位）
+        icon_sz = 86 * s
+        _paste_brand_icon(
             canvas,
-            (MARGIN_X, y, CANVAS_WIDTH - MARGIN_X, y + height),
-            radius=24,
-            accent_tint=theme.primary,
+            brand_icon,
+            (MARGIN_X + 26) * s,
+            y + (height * s - icon_sz) // 2,
+            icon_sz,
+            radius=20 * s,
+            theme=theme,
+            scale=s,
         )
 
-        crest = _render_grade_crest(report.grade, theme, self.fonts, size=164)
-        canvas.alpha_composite(crest, (MARGIN_X + 26, y + 22))
-
-        mid_x = MARGIN_X + 214
-        eyebrow_font = self.fonts.get("bold", 15)
-        draw.text(
-            (mid_x, y + 32),
-            "星辉血统认证  ·  LUCK CERTIFICATE",
-            font=eyebrow_font,
-            fill=(*theme.primary, 235),
-        )
-
-        title_font = self.fonts.get("bold", 38)
-        draw.text((mid_x, y + 58), report.title, font=title_font, fill=COLOR_TEXT_PRIMARY)
-
-        pill_font = self.fonts.get("bold", 15)
-        pw1, _ = _draw_pill(
-            canvas,
-            draw,
-            mid_x,
-            y + 116,
-            f"超越全服 {report.beat_percent:.1f}% 理论玩家",
-            pill_font,
-            bg=(*theme.primary, 42),
-            fg=(*theme.primary, 255),
-            outline=(*theme.primary, 150),
-            pad_x=15,
-            pad_y=7,
-        )
-        _draw_pill(
-            canvas,
-            draw,
-            mid_x + pw1 + 12,
-            y + 116,
-            report.confidence_level,
-            self.fonts.get("regular", 15),
-            bg=(148, 163, 210, 36),
-            fg=COLOR_TEXT_SECONDARY,
-            outline=(148, 163, 210, 96),
-            pad_x=14,
-            pad_y=7,
-        )
-
-        # 右侧超大综合得分
-        score_str = f"{report.composite_score:.1f}"
-        score_font = self.fonts.get("num", 68)
-        unit_font = self.fonts.get("num", 20)
-        sub_font = self.fonts.get("regular", 14)
-
-        sw, _ = _measure_text(draw, score_str, score_font)
-        uw, _ = _measure_text(draw, "/ 100", unit_font)
-        right_edge = CANVAS_WIDTH - MARGIN_X - 32
-        sx = right_edge - sw - uw - 8
-        draw.text((sx, y + 38), score_str, font=score_font, fill=(*theme.primary, 255))
-        draw.text((right_edge - uw, y + 82), "/ 100", font=unit_font, fill=COLOR_TEXT_MUTED)
-
-        raw_note = f"原始分位 {report.raw_score:.1f}  ·  {report.simulations:,} 次模拟"
-        rw, _ = _measure_text(draw, raw_note, sub_font)
-        draw.text((right_edge - rw, y + 126), raw_note, font=sub_font, fill=COLOR_TEXT_SECONDARY)
-
-        # 底部点评引用条（真实 Alpha 混合）
-        quote_y = y + 196
-        quote_h = height - 216
-        qx1, qx2 = MARGIN_X + 26, CANVAS_WIDTH - MARGIN_X - 26
+        # 右侧：综合欧气分 + 精巧评级印章
+        rx_end = (CANVAS_WIDTH - MARGIN_X - 28) * s
+        stamp_s = 58 * s
+        sx1 = rx_end - stamp_s
+        sy1 = y + (height * s - stamp_s) // 2
         _draw_rounded_alpha_rect(
             canvas,
-            (qx1, quote_y, qx2, quote_y + quote_h),
-            radius=14,
-            fill=(11, 15, 36, 175),
-            outline=(148, 168, 240, 48),
-            width=1,
+            (sx1, sy1, rx_end, sy1 + stamp_s),
+            radius=16 * s,
+            fill=(*theme.primary, 36),
+            outline=(*theme.primary, 190),
+            width=2 * s,
         )
-        draw.rounded_rectangle(
-            (qx1 + 12, quote_y + 12, qx1 + 17, quote_y + quote_h - 12),
-            radius=3,
-            fill=(*theme.primary, 235),
+        grade_font_sz = 34 if len(report.grade) <= 1 else 26
+        _draw_text_anchored(
+            draw,
+            sx1 + stamp_s // 2,
+            sy1 + stamp_s // 2,
+            report.grade,
+            self.fonts.get("num", grade_font_sz * s),
+            (*theme.primary, 255),
+            align_x="center",
+            align_y="center",
         )
-        qfont = self.fonts.get("regular", 18)
-        ty = quote_y + 13
-        for line in summary_lines:
-            draw.text((qx1 + 30, ty), line, font=qfont, fill=COLOR_TEXT_PRIMARY)
-            ty += 27
+
+        score_rx = sx1 - 22 * s
+        score_w, _ = _draw_text_anchored(
+            draw,
+            score_rx,
+            y + 34 * s,
+            f"{report.composite_score:.1f}",
+            self.fonts.get("num", 44 * s),
+            COLOR_TEXT_PRIMARY,
+            align_x="right",
+        )
+        _draw_text_anchored(
+            draw,
+            score_rx,
+            y + 88 * s,
+            "综合欧气分",
+            self.fonts.get("regular", 12 * s),
+            COLOR_TEXT_MUTED,
+            align_x="right",
+        )
+
+        # 中左：星塔旅人 + 称号胶囊 + 账号短信息（严格限宽防撞右侧评分）
+        tx = (MARGIN_X + 134) * s
+        safe_right = score_rx - max(score_w, 96 * s) - 26 * s
+        avail_w = max(220 * s, safe_right - tx)
+
+        title_w, _ = _draw_text_anchored(
+            draw, tx, y + 32 * s, "星塔旅人", self.fonts.get("bold", 26 * s), COLOR_TEXT_PRIMARY
+        )
+        pill_x = tx + title_w + 14 * s
+        pill_font = self.fonts.get("bold", 14 * s)
+        pill_max_w = max(80 * s, safe_right - pill_x - 24 * s)
+        pill_text = _truncate_text(draw, report.title, pill_font, pill_max_w)
+        pw, _ = _measure_text(draw, pill_text, pill_font)
+        _draw_rounded_alpha_rect(
+            canvas,
+            (pill_x, y + 33 * s, pill_x + pw + 24 * s, y + 61 * s),
+            radius=14 * s,
+            fill=(*theme.primary, 34),
+            outline=(*theme.primary, 125),
+            width=1 * s,
+        )
+        _draw_text_anchored(
+            draw,
+            pill_x + (pw + 24 * s) // 2,
+            y + 47 * s,
+            pill_text,
+            pill_font,
+            (*theme.primary, 255),
+            align_x="center",
+            align_y="center",
+        )
+
+        if account is not None:
+            uid_disp = "UID 已隐藏" if hide_uid else f"UID {account.uid}"
+            nick_short = _truncate_text(
+                draw, account.nickname, self.fonts.get("regular", 14 * s), 160 * s
+            )
+            meta_raw = f"{nick_short}  ·  {uid_disp}  ·  超越 {report.beat_percent:.1f}%"
+        else:
+            meta_raw = f"本地分析档案  ·  超越 {report.beat_percent:.1f}%"
+
+        meta_font = self.fonts.get("regular", 14 * s)
+        meta_clean = _truncate_text(draw, meta_raw, meta_font, avail_w)
+        _draw_text_anchored(draw, tx, y + 79 * s, meta_clean, meta_font, COLOR_TEXT_SECONDARY)
 
     def _draw_kpi_strip(
         self,
@@ -1005,65 +1289,65 @@ class ShareCardRenderer:
         report: LuckReport,
         theme: GradeTheme,
     ) -> None:
-        stats = report.stats
-        gap = 18
+        s = RENDER_SCALE
+        st = report.stats
+        gap = 16
         card_w = (CONTENT_WIDTH - gap * 3) // 4
-
         avg_str = (
-            f"{stats.overall_avg_pulls_per_5star:.1f} 抽"
-            if stats.overall_avg_pulls_per_5star is not None
+            f"{st.overall_avg_pulls_per_5star:.1f} 抽"
+            if st.overall_avg_pulls_per_5star is not None
             else "--"
         )
         win_str = (
-            f"{stats.limited_win_rate * 100:.1f}%"
-            if stats.limited_win_rate is not None
+            f"{st.limited_win_rate * 100:.0f}%"
+            if st.limited_win_rate is not None
             else "--"
         )
         kpis: list[tuple[str, str, str, tuple[int, int, int]]] = [
             (
-                "总招募次数",
-                f"{stats.total_pulls:,}",
-                f"约 {stats.estimated_currency:,} {stats.currency_name}",
+                "总抽数",
+                f"{st.total_pulls:,}",
+                f"≈ {st.estimated_currency:,} {st.currency_name}",
                 (167, 139, 250),
             ),
             (
                 "五星总数",
-                f"{stats.total_5star} 个",
-                f"综合出率 {stats.overall_5star_rate * 100:.2f}%",
+                f"{st.total_5star}",
+                f"综合出率 {st.overall_5star_rate * 100:.2f}%",
                 theme.primary,
             ),
             (
-                "平均出金间隔",
+                "平均出金",
                 avg_str,
-                f"理论期望 {report.expected_5star_pulls:.1f} 抽",
+                f"理论期望 {report.expected_5star_pulls:.1f}",
                 (56, 189, 248),
             ),
             (
-                "限定不歪率",
+                "限定不歪",
                 win_str,
-                f"UP {stats.limited_rate_up_5star} · 歪池 {stats.limited_off_banner_5star}",
+                f"UP {st.limited_rate_up_5star} · 歪 {st.limited_off_banner_5star}",
                 (52, 211, 153),
             ),
         ]
+        lbl_f = self.fonts.get("regular", 13 * s)
+        val_f = self.fonts.get("bold", 26 * s)
+        sub_f = self.fonts.get("regular", 12 * s)
 
-        label_font = self.fonts.get("regular", 15)
-        val_font = self.fonts.get("bold", 30)
-        sub_font = self.fonts.get("regular", 14)
-
-        for idx, (label, value, sub, accent) in enumerate(kpis):
-            cx1 = MARGIN_X + idx * (card_w + gap)
-            cx2 = cx1 + card_w
-            _draw_glass_card(canvas, (cx1, y, cx2, y + height), radius=18)
-            draw.rounded_rectangle(
-                (cx1 + 20, y + 12, cx1 + 64, y + 16),
-                radius=2,
-                fill=(*accent, 235),
+        for idx, (label, val, sub, acc) in enumerate(kpis):
+            x1 = (MARGIN_X + idx * (card_w + gap)) * s
+            x2 = x1 + card_w * s
+            self._draw_glass_card(canvas, draw, x1, y, x2, y + height * s, radius=18)
+            _draw_rounded_alpha_rect(
+                canvas,
+                (x1 + 20 * s, y + 12 * s, x1 + 52 * s, y + 16 * s),
+                radius=2 * s,
+                fill=(*acc, 235),
             )
-            draw.text((cx1 + 20, y + 24), label, font=label_font, fill=COLOR_TEXT_SECONDARY)
-            draw.text((cx1 + 20, y + 50), value, font=val_font, fill=COLOR_TEXT_PRIMARY)
-            draw.text((cx1 + 20, y + 92), sub, font=sub_font, fill=COLOR_TEXT_MUTED)
+            _draw_text_anchored(draw, x1 + 20 * s, y + 24 * s, label, lbl_f, COLOR_TEXT_SECONDARY)
+            _draw_text_anchored(draw, x1 + 20 * s, y + 46 * s, val, val_f, COLOR_TEXT_PRIMARY)
+            _draw_text_anchored(draw, x1 + 20 * s, y + 80 * s, sub, sub_f, COLOR_TEXT_MUTED)
 
-    def _draw_mid_analytics_row(
+    def _draw_mid_row(
         self,
         canvas: Image.Image,
         draw: ImageDraw.ImageDraw,
@@ -1072,397 +1356,375 @@ class ShareCardRenderer:
         report: LuckReport,
         theme: GradeTheme,
     ) -> None:
-        gap = 20
-        col_w = (CONTENT_WIDTH - gap) // 2
-        sec_font = self.fonts.get("bold", 20)
+        s = RENDER_SCALE
+        gap = 18
+        left_w = 444
+        right_w = CONTENT_WIDTH - left_w - gap
+        lx1, lx2 = MARGIN_X * s, (MARGIN_X + left_w) * s
+        rx1, rx2 = (MARGIN_X + left_w + gap) * s, (CANVAS_WIDTH - MARGIN_X) * s
 
-        # 左卡：四维雷达图
-        lx1, lx2 = MARGIN_X, MARGIN_X + col_w
-        _draw_glass_card(canvas, (lx1, y, lx2, y + height), radius=22)
-        _draw_section_heading(
-            canvas,
+        # 左卡：四维雷达
+        self._draw_glass_card(canvas, draw, lx1, y, lx2, y + height * s, radius=20)
+        _draw_four_point_star(canvas, lx1 + 26 * s, y + 28 * s, 7 * s, (*theme.primary, 240))
+        _draw_text_anchored(
             draw,
-            lx1 + 24,
-            y + 20,
-            "四维血统雷达",
-            sec_font,
-            star_color=(*theme.primary, 245),
+            lx1 + 40 * s,
+            y + 28 * s,
+            "四维评估",
+            self.fonts.get("bold", 16 * s),
+            COLOR_TEXT_PRIMARY,
+            align_y="center",
         )
-        radar = _render_radar_chart(report, theme, self.fonts, width=col_w - 32, height=height - 64)
-        canvas.alpha_composite(radar, (lx1 + 16, y + 54))
-
-        # 右卡：双轨保底与卡池追踪
-        rx1, rx2 = lx2 + gap, CANVAS_WIDTH - MARGIN_X
-        _draw_glass_card(canvas, (rx1, y, rx2, y + height), radius=22)
-        _draw_section_heading(
-            canvas, draw, rx1 + 24, y + 20, "双轨保底与卡池追踪", sec_font, star_color=COLOR_CYAN
+        _draw_mini_radar(
+            canvas,
+            (lx1 + lx2) // 2,
+            y + 150 * s,
+            74 * s,
+            report,
+            theme,
+            self.fonts,
+            s,
         )
 
-        trekker = report.stats.pools[PoolType.LIMITED_TREKKER]
-        disc = report.stats.pools[PoolType.LIMITED_DISC]
+        # 右卡：保底进度
+        self._draw_glass_card(canvas, draw, rx1, y, rx2, y + height * s, radius=20)
+        _draw_four_point_star(canvas, rx1 + 26 * s, y + 28 * s, 7 * s, (56, 189, 248, 240))
+        _draw_text_anchored(
+            draw,
+            rx1 + 40 * s,
+            y + 28 * s,
+            "保底进度",
+            self.fonts.get("bold", 16 * s),
+            COLOR_TEXT_PRIMARY,
+            align_y="center",
+        )
+
+        st = report.stats
+        trekker = st.pools[PoolType.LIMITED_TREKKER]
+        disc = st.pools[PoolType.LIMITED_DISC]
         spark = trekker.active_spark
-
-        spark_pulls = spark.pulls_in_banner if spark is not None else 0
-        spark_limit = spark.spark_threshold if spark is not None else 120
-        spark_sub = (
-            f"{spark.banner_name} · 已达井可直领！"
-            if (spark is not None and spark.spark_reached)
-            else (
-                f"{spark.banner_name} · 差 {spark.remaining_to_spark} 抽"
-                if spark is not None
-                else "当前暂无活跃限时旅人卡池"
-            )
-        )
+        sp_cur = spark.pulls_in_banner if spark is not None else 0
+        sp_lim = spark.spark_threshold if spark is not None else 120
 
         tracks = [
             (
-                "旅人限时 · 160 共享硬保底",
-                f"{trekker.current_hard_pity} / {trekker.hard_pity_limit}",
-                f"累计 {trekker.total_pulls} 抽 · 距保底还差 {trekker.remaining_to_hard_pity} 抽",
-                trekker.current_hard_pity / float(trekker.hard_pity_limit),
+                "旅人限时 · 共享保底",
+                trekker.current_hard_pity,
+                trekker.hard_pity_limit,
                 (139, 92, 246),
                 (246, 200, 95),
             ),
             (
-                "当期旅人 · 120 单池直领井",
-                f"{spark_pulls} / {spark_limit}",
-                spark_sub,
-                spark_pulls / float(spark_limit),
+                "当期旅人 · 单池井",
+                sp_cur,
+                sp_lim,
                 (56, 189, 248),
                 (129, 140, 248),
             ),
             (
-                "秘纹限时 · 120 限时硬保底",
-                f"{disc.current_hard_pity} / {disc.hard_pity_limit}",
-                f"累计 {disc.total_pulls} 抽 · 距保底还差 {disc.remaining_to_hard_pity} 抽",
-                disc.current_hard_pity / float(disc.hard_pity_limit),
+                "秘纹限时 · 保底",
+                disc.current_hard_pity,
+                disc.hard_pity_limit,
                 (244, 114, 182),
                 (251, 191, 36),
             ),
         ]
+        bar_w = (right_w - 48) * s
+        ty = y + 60 * s
+        t_font = self.fonts.get("bold", 14 * s)
+        n_font = self.fonts.get("num", 15 * s)
+        for title, cur, lim, c0, c1 in tracks:
+            _draw_text_anchored(draw, rx1 + 24 * s, ty, title, t_font, COLOR_TEXT_PRIMARY)
+            _draw_text_anchored(
+                draw,
+                rx2 - 24 * s,
+                ty - 1 * s,
+                f"{cur} / {lim}",
+                n_font,
+                (*theme.primary, 255),
+                align_x="right",
+            )
+            _draw_gradient_bar(
+                canvas,
+                rx1 + 24 * s,
+                ty + 24 * s,
+                bar_w,
+                12 * s,
+                cur / float(max(1, lim)),
+                c0,
+                c1,
+                track_outline=(138, 162, 238, 45),
+            )
+            ty += 53 * s
 
-        t_font = self.fonts.get("bold", 16)
-        n_font = self.fonts.get("num", 16)
-        s_font = self.fonts.get("regular", 13)
-        bar_w = col_w - 48
-        cy = y + 68
-        for title, count_txt, sub_txt, ratio, c0, c1 in tracks:
-            draw.text((rx1 + 24, cy), title, font=t_font, fill=COLOR_TEXT_PRIMARY)
-            cw, _ = _measure_text(draw, count_txt, n_font)
-            draw.text((rx2 - 24 - cw, cy), count_txt, font=n_font, fill=COLOR_GOLD)
-            _draw_progress_bar(canvas, rx1 + 24, cy + 28, bar_w, 14, ratio, c0, c1)
-            sub_clean = _truncate_text(draw, sub_txt, s_font, bar_w)
-            draw.text((rx1 + 24, cy + 48), sub_clean, font=s_font, fill=COLOR_TEXT_MUTED)
-            cy += 80
-
-        std_t = report.stats.pools[PoolType.STANDARD_TREKKER]
-        std_d = report.stats.pools[PoolType.STANDARD_DISC]
-        beg = report.stats.pools[PoolType.BEGINNER]
-        summary_strip = (
-            f"常驻旅人 {std_t.total_pulls} 抽({std_t.five_star_count}金)  ·  "
-            f"常驻秘纹 {std_d.total_pulls} 抽({std_d.five_star_count}金)  ·  "
-            f"新手池 {beg.total_pulls} 抽({beg.five_star_count}金)"
+        std_t = st.pools[PoolType.STANDARD_TREKKER]
+        std_d = st.pools[PoolType.STANDARD_DISC]
+        beg = st.pools[PoolType.BEGINNER]
+        strip = (
+            f"常驻旅人 {std_t.total_pulls}抽({std_t.five_star_count}金)  ·  "
+            f"常驻秘纹 {std_d.total_pulls}抽({std_d.five_star_count}金)  ·  "
+            f"新手 {beg.total_pulls}抽({beg.five_star_count}金)"
         )
         _draw_rounded_alpha_rect(
             canvas,
-            (rx1 + 24, y + height - 46, rx2 - 24, y + height - 16),
-            radius=10,
-            fill=(12, 16, 38, 180),
-            outline=(140, 160, 235, 36),
-            width=1,
+            (rx1 + 24 * s, y + (height - 42) * s, rx2 - 24 * s, y + (height - 16) * s),
+            radius=9 * s,
+            fill=(12, 16, 36, 175),
         )
-        draw.text(
-            (rx1 + 36, y + height - 39),
-            _truncate_text(draw, summary_strip, s_font, bar_w - 24),
-            font=s_font,
-            fill=COLOR_TEXT_SECONDARY,
+        strip_font = self.fonts.get("regular", 12 * s)
+        _draw_text_anchored(
+            draw,
+            (rx1 + rx2) // 2,
+            y + (height - 29) * s,
+            _truncate_text(draw, strip, strip_font, bar_w - 20 * s),
+            strip_font,
+            COLOR_TEXT_SECONDARY,
+            align_x="center",
+            align_y="center",
         )
 
-    def _draw_five_star_sequence(
+    def _draw_five_star_list(
         self,
         canvas: Image.Image,
         draw: ImageDraw.ImageDraw,
         y: int,
         height: int,
+        row_h: int,
         visible: list[FiveStarPull],
         hidden_count: int,
         report: LuckReport,
         theme: GradeTheme,
     ) -> None:
-        _draw_glass_card(canvas, (MARGIN_X, y, CANVAS_WIDTH - MARGIN_X, y + height), radius=22)
+        s = RENDER_SCALE
+        x1, x2 = MARGIN_X * s, (CANVAS_WIDTH - MARGIN_X) * s
+        self._draw_glass_card(canvas, draw, x1, y, x2, y + height * s, radius=20)
 
-        sec_font = self.fonts.get("bold", 20)
-        legend_font = self.fonts.get("regular", 13)
-        _draw_section_heading(
-            canvas,
+        _draw_four_point_star(canvas, (MARGIN_X + 26) * s, y + 28 * s, 7 * s, (*theme.primary, 240))
+        _draw_text_anchored(
             draw,
-            MARGIN_X + 24,
-            y + 20,
-            "五星出金记录轨迹（最新在前）",
-            sec_font,
-            star_color=(*theme.primary, 245),
+            (MARGIN_X + 40) * s,
+            y + 28 * s,
+            "五星出金记录",
+            self.fonts.get("bold", 16 * s),
+            COLOR_TEXT_PRIMARY,
+            align_y="center",
+        )
+        _draw_text_anchored(
+            draw,
+            (CANVAS_WIDTH - MARGIN_X - 24) * s,
+            y + 28 * s,
+            f"最新在前 · 共 {report.stats.total_5star} 金",
+            self.fonts.get("regular", 12 * s),
+            COLOR_TEXT_MUTED,
+            align_x="right",
+            align_y="center",
         )
 
-        legends = [
-            ("≤30 欧", COLOR_EMERALD),
-            ("31~60 稳", COLOR_CYAN),
-            ("61~100 偏非", COLOR_AMBER),
-            (">100 保底警告", COLOR_CRIMSON),
-        ]
-        lx = CANVAS_WIDTH - MARGIN_X - 24
-        for label, col in reversed(legends):
-            lw, _ = _measure_text(draw, label, legend_font)
-            lx -= lw
-            draw.text((lx, y + 25), label, font=legend_font, fill=COLOR_TEXT_SECONDARY)
-            lx -= 16
-            draw.ellipse((lx, y + 28, lx + 10, y + 38), fill=col)
-            lx -= 16
-
         if not visible:
-            empty_font = self.fonts.get("regular", 17)
-            draw.text(
-                (MARGIN_X + 28, y + 74),
-                "当前暂无五星出货记录，继续攒运等待金色星辉闪耀吧！",
-                font=empty_font,
-                fill=COLOR_TEXT_MUTED,
+            _draw_text_anchored(
+                draw,
+                (CANVAS_WIDTH // 2) * s,
+                y + 88 * s,
+                "暂无五星记录",
+                self.fonts.get("regular", 15 * s),
+                COLOR_TEXT_MUTED,
+                align_x="center",
+                align_y="center",
             )
             return
 
-        tag_font = self.fonts.get("bold", 13)
-        name_font = self.fonts.get("bold", 16)
-        pull_num_font = self.fonts.get("bold", 15)
-        date_font = self.fonts.get("num", 14)
+        bar_x = (MARGIN_X + 306) * s
+        bar_w = (CONTENT_WIDTH - 306 - 144) * s
+        ry = y + 60 * s
 
-        row_y = y + 66
-        bar_x = MARGIN_X + 344
-        bar_max_w = 434
+        # 理论期望竖虚线参考刻度
+        exp_ratio = min(0.95, report.expected_5star_pulls / 160.0)
+        ref_x = bar_x + int(bar_w * exp_ratio)
+        top_ref = ry + 2 * s
+        bot_ref = ry + len(visible) * row_h * s - 6 * s
+        for dy in range(top_ref, bot_ref, 10 * s):
+            draw.line(
+                (ref_x, dy, ref_x, min(bot_ref, dy + 5 * s)),
+                fill=(255, 255, 255, 34),
+                width=1 * s,
+            )
+
+        tag_f = self.fonts.get("bold", 11 * s)
+        name_f = self.fonts.get("bold", 15 * s)
+        up_num_f = self.fonts.get("num", 11 * s)
+        pull_f = self.fonts.get("bold", 14 * s)
+        date_f = self.fonts.get("num_reg", 12 * s)
 
         for idx, item in enumerate(visible):
-            row_alpha = 150 if idx % 2 == 0 else 108
+            cy = ry + (row_h * s) // 2
+            if idx % 2 == 0:
+                _draw_rounded_alpha_rect(
+                    canvas,
+                    (
+                        (MARGIN_X + 18) * s,
+                        ry + 3 * s,
+                        (CANVAS_WIDTH - MARGIN_X - 18) * s,
+                        ry + (row_h - 3) * s,
+                    ),
+                    radius=10 * s,
+                    fill=(13, 18, 38, 128),
+                )
+
+            ptxt, prgb = POOL_SHORT_TAGS[item.pool_type]
             _draw_rounded_alpha_rect(
                 canvas,
-                (MARGIN_X + 20, row_y, CANVAS_WIDTH - MARGIN_X - 20, row_y + 38),
-                radius=10,
-                fill=(14, 19, 44, row_alpha),
+                ((MARGIN_X + 28) * s, cy - 11 * s, (MARGIN_X + 98) * s, cy + 11 * s),
+                radius=11 * s,
+                fill=(*prgb, 32),
+                outline=(*prgb, 105),
+                width=1 * s,
             )
-
-            # 卡池短标签（半透明发光胶囊）
-            pool_txt, pool_rgb = POOL_SHORT_TAGS[item.pool_type]
-            _draw_pill(
-                canvas,
+            _draw_text_anchored(
                 draw,
-                MARGIN_X + 30,
-                row_y + 7,
-                pool_txt,
-                tag_font,
-                bg=(*pool_rgb, 36),
-                fg=(*pool_rgb, 255),
-                outline=(*pool_rgb, 110),
-                pad_x=10,
-                pad_y=3,
-                min_width=76,
+                (MARGIN_X + 63) * s,
+                cy,
+                ptxt,
+                tag_f,
+                (*prgb, 255),
+                align_x="center",
+                align_y="center",
             )
 
-            # 角色/秘纹名称
-            item_name = _truncate_text(draw, item.item_name, name_font, 134)
-            draw.text(
-                (MARGIN_X + 118, row_y + 8),
-                item_name,
-                font=name_font,
-                fill=COLOR_TEXT_PRIMARY,
+            _draw_text_anchored(
+                draw,
+                (MARGIN_X + 110) * s,
+                cy,
+                _truncate_text(draw, item.item_name, name_f, 118 * s),
+                name_f,
+                COLOR_TEXT_PRIMARY,
+                align_y="center",
             )
 
-            # UP / 歪 / 硬保底 / 常规 徽标
             if item.triggered_hard_pity:
-                _draw_pill(
+                _draw_rounded_alpha_rect(
                     canvas,
-                    draw,
-                    MARGIN_X + 264,
-                    row_y + 7,
-                    "硬保底",
-                    tag_font,
-                    bg=(248, 113, 113, 44),
-                    fg=COLOR_CRIMSON,
+                    ((MARGIN_X + 236) * s, cy - 11 * s, (MARGIN_X + 288) * s, cy + 11 * s),
+                    radius=7 * s,
+                    fill=(248, 113, 113, 40),
                     outline=(248, 113, 113, 150),
-                    pad_x=9,
-                    pad_y=3,
-                    min_width=58,
+                    width=1 * s,
+                )
+                _draw_text_anchored(
+                    draw,
+                    (MARGIN_X + 262) * s,
+                    cy,
+                    "硬保底",
+                    tag_f,
+                    (248, 113, 113, 255),
+                    align_x="center",
+                    align_y="center",
                 )
             elif item.is_rate_up is True:
-                _draw_pill(
+                _draw_rounded_alpha_rect(
                     canvas,
+                    ((MARGIN_X + 240) * s, cy - 11 * s, (MARGIN_X + 284) * s, cy + 11 * s),
+                    radius=7 * s,
+                    fill=(246, 200, 95, 38),
+                    outline=(246, 200, 95, 145),
+                    width=1 * s,
+                )
+                _draw_text_anchored(
                     draw,
-                    MARGIN_X + 264,
-                    row_y + 7,
+                    (MARGIN_X + 262) * s,
+                    cy,
                     "UP",
-                    tag_font,
-                    bg=(246, 200, 95, 42),
-                    fg=COLOR_GOLD,
-                    outline=(246, 200, 95, 155),
-                    pad_x=12,
-                    pad_y=3,
-                    min_width=58,
+                    up_num_f,
+                    (246, 200, 95, 255),
+                    align_x="center",
+                    align_y="center",
                 )
             elif item.is_rate_up is False:
-                _draw_pill(
+                _draw_rounded_alpha_rect(
                     canvas,
-                    draw,
-                    MARGIN_X + 264,
-                    row_y + 7,
-                    "歪",
-                    tag_font,
-                    bg=(248, 113, 113, 40),
-                    fg=COLOR_CRIMSON,
-                    outline=(248, 113, 113, 135),
-                    pad_x=12,
-                    pad_y=3,
-                    min_width=58,
+                    ((MARGIN_X + 240) * s, cy - 11 * s, (MARGIN_X + 284) * s, cy + 11 * s),
+                    radius=7 * s,
+                    fill=(248, 113, 113, 36),
+                    outline=(248, 113, 113, 140),
+                    width=1 * s,
                 )
-            else:
-                _draw_pill(
-                    canvas,
+                _draw_text_anchored(
                     draw,
-                    MARGIN_X + 264,
-                    row_y + 7,
-                    "常规",
-                    tag_font,
-                    bg=(148, 163, 184, 34),
-                    fg=COLOR_TEXT_SECONDARY,
-                    outline=(148, 163, 184, 95),
-                    pad_x=10,
-                    pad_y=3,
-                    min_width=58,
+                    (MARGIN_X + 262) * s,
+                    cy,
+                    "歪",
+                    tag_f,
+                    (248, 113, 113, 255),
+                    align_x="center",
+                    align_y="center",
                 )
 
-            # 横向双色渐变进度条
-            pool_limit = report.stats.pools[item.pool_type].hard_pity_limit
-            scale_base = max(pool_limit, item.pulls_since_last_5star, 120)
-            ratio = item.pulls_since_last_5star / float(scale_base)
-            c0, c1, txt_col = _bar_gradient_for_pulls(item.pulls_since_last_5star)
-            _draw_progress_bar(
+            c0, c1, tc = _bar_gradient_for_pulls(item.pulls_since_last_5star)
+            pool_lim = report.stats.pools[item.pool_type].hard_pity_limit
+            scale_base = max(pool_lim, item.pulls_since_last_5star, 120)
+            ratio = max(item.pulls_since_last_5star / float(scale_base), 18.0 / (bar_w / s))
+            _draw_gradient_bar(
                 canvas,
                 bar_x,
-                row_y + 12,
-                bar_max_w,
-                14,
-                max(ratio, 22.0 / bar_max_w),
+                cy - 6 * s,
+                bar_w,
+                12 * s,
+                ratio,
                 c0,
                 c1,
+                track_fill=(13, 17, 36, 205),
             )
 
-            # 抽数文字（使用中文字体避免 "抽" 缺字）
-            pull_txt = f"{item.pulls_since_last_5star} 抽"
-            draw.text(
-                (bar_x + bar_max_w + 14, row_y + 9),
-                pull_txt,
-                font=pull_num_font,
-                fill=txt_col,
+            _draw_text_anchored(
+                draw,
+                bar_x + bar_w + 58 * s,
+                cy,
+                f"{item.pulls_since_last_5star} 抽",
+                pull_f,
+                (*tc, 255),
+                align_x="right",
+                align_y="center",
             )
-
-            # 日期
-            date_short = item.pulled_at[:10]
-            dw, _ = _measure_text(draw, date_short, date_font)
-            draw.text(
-                (CANVAS_WIDTH - MARGIN_X - 32 - dw, row_y + 10),
+            date_short = item.pulled_at[5:10] if len(item.pulled_at) >= 10 else item.pulled_at
+            _draw_text_anchored(
+                draw,
+                (CANVAS_WIDTH - MARGIN_X - 26) * s,
+                cy,
                 date_short,
-                font=date_font,
-                fill=COLOR_TEXT_MUTED,
+                date_f,
+                COLOR_TEXT_MUTED,
+                align_x="right",
+                align_y="center",
             )
-            row_y += 46
+            ry += row_h * s
 
         if hidden_count > 0:
-            more_txt = f"… 其余 {hidden_count} 条更早五星记录已省略，可在桌面客户端查看完整时间轴"
-            draw.text(
-                (MARGIN_X + 28, row_y + 4),
-                more_txt,
-                font=self.fonts.get("regular", 14),
-                fill=COLOR_TEXT_MUTED,
+            _draw_text_anchored(
+                draw,
+                (MARGIN_X + 26) * s,
+                ry + 6 * s,
+                f"+ 其余 {hidden_count} 条更早记录",
+                self.fonts.get("regular", 12 * s),
+                COLOR_TEXT_MUTED,
             )
-
-    def _draw_diagnostics_row(
-        self,
-        canvas: Image.Image,
-        draw: ImageDraw.ImageDraw,
-        y: int,
-        height: int,
-        highlight_blocks: list[list[str]],
-        advice_blocks: list[list[str]],
-        theme: GradeTheme,
-    ) -> None:
-        gap = 20
-        col_w = (CONTENT_WIDTH - gap) // 2
-        sec_font = self.fonts.get("bold", 19)
-        body_font = self.fonts.get("regular", 17)
-
-        # 左栏：欧非高光
-        lx1, lx2 = MARGIN_X, MARGIN_X + col_w
-        _draw_glass_card(canvas, (lx1, y, lx2, y + height), radius=22)
-        _draw_section_heading(
-            canvas,
-            draw,
-            lx1 + 24,
-            y + 20,
-            "高光与扎心时刻",
-            sec_font,
-            star_color=COLOR_GOLD,
-            text_color=COLOR_GOLD,
-        )
-        cy = y + 60
-        for lines in highlight_blocks:
-            draw.polygon(
-                [(lx1 + 31, cy + 7), (lx1 + 36, cy + 12), (lx1 + 31, cy + 17), (lx1 + 26, cy + 12)],
-                fill=(*theme.primary, 235),
-            )
-            for line in lines:
-                draw.text((lx1 + 48, cy), line, font=body_font, fill=COLOR_TEXT_PRIMARY)
-                cy += 26
-            cy += 12
-
-        # 右栏：下池保底规划
-        rx1, rx2 = lx2 + gap, CANVAS_WIDTH - MARGIN_X
-        _draw_glass_card(canvas, (rx1, y, rx2, y + height), radius=22)
-        _draw_section_heading(
-            canvas,
-            draw,
-            rx1 + 24,
-            y + 20,
-            "双轨保底与下池建议",
-            sec_font,
-            star_color=COLOR_CYAN,
-            text_color=COLOR_CYAN,
-        )
-        cy = y + 60
-        for lines in advice_blocks:
-            draw.polygon(
-                [(rx1 + 31, cy + 7), (rx1 + 36, cy + 12), (rx1 + 31, cy + 17), (rx1 + 26, cy + 12)],
-                fill=COLOR_CYAN,
-            )
-            for line in lines:
-                draw.text((rx1 + 48, cy), line, font=body_font, fill=COLOR_TEXT_PRIMARY)
-                cy += 26
-            cy += 12
 
     def _draw_footer(
         self,
         draw: ImageDraw.ImageDraw,
         y: int,
-        report: LuckReport,
+        timestamp: str,
     ) -> None:
-        draw.line(
-            (MARGIN_X, y, CANVAS_WIDTH - MARGIN_X, y),
-            fill=(148, 168, 240, 58),
-            width=1,
+        s = RENDER_SCALE
+        f_font = self.fonts.get("num_reg", 12 * s)
+        _draw_text_anchored(
+            draw, MARGIN_X * s, y + 8 * s, "StellaSora Gacha Analyzer", f_font, COLOR_TEXT_MUTED
         )
-        f_font = self.fonts.get("regular", 14)
-        left_txt = (
-            "Generated locally by StellaSora Gacha Analyzer  ·  纯本地离线计算  ·  MIT Open Source"
-        )
-        right_txt = f"规则基准: 5★ 2.0% · 160共享保底 + 120单池井 · 共 {report.total_pulls} 抽"
-        draw.text((MARGIN_X, y + 18), left_txt, font=f_font, fill=COLOR_TEXT_MUTED)
-        rw, _ = _measure_text(draw, right_txt, f_font)
-        draw.text(
-            (CANVAS_WIDTH - MARGIN_X - rw, y + 18),
-            right_txt,
-            font=f_font,
-            fill=COLOR_TEXT_MUTED,
+        date_only = timestamp[:10] if len(timestamp) >= 10 else timestamp
+        _draw_text_anchored(
+            draw,
+            (CANVAS_WIDTH - MARGIN_X) * s,
+            y + 8 * s,
+            date_only,
+            f_font,
+            COLOR_TEXT_MUTED,
+            align_x="right",
         )

@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
 from stella_gacha.analytics.luck_engine import LuckEngine
-from stella_gacha.analytics.share_card import CANVAS_WIDTH, ShareCardRenderer
+from stella_gacha.analytics.share_card import (
+    CANVAS_WIDTH,
+    ShareCardRenderer,
+    extract_icon_from_pe_readonly,
+    load_game_brand_icon,
+)
 from stella_gacha.config_loader import ConfigLoader
 from stella_gacha.models.schema import (
     Account,
@@ -82,7 +88,7 @@ def test_render_share_card_for_sample_and_empty_accounts(tmp_path: Path) -> None
     with Image.open(empty_out) as img:
         assert img.format == "PNG"
         assert img.width == CANVAS_WIDTH
-        assert img.height >= 1000
+        assert 680 <= img.height <= 900
 
     # 2. 示例存档战报渲染
     sample_records = _load_sample_records(paths.root_dir)
@@ -99,7 +105,7 @@ def test_render_share_card_for_sample_and_empty_accounts(tmp_path: Path) -> None
     with Image.open(sample_out) as img:
         assert img.format == "PNG"
         assert img.width == CANVAS_WIDTH
-        assert img.height >= 1200
+        assert 800 <= img.height <= 1150
 
 
 def test_render_share_card_truncates_many_five_stars_gracefully(tmp_path: Path) -> None:
@@ -149,4 +155,25 @@ def test_render_share_card_truncates_many_five_stars_gracefully(tmp_path: Path) 
     assert out_path.exists()
     with Image.open(out_path) as img:
         assert img.width == CANVAS_WIDTH
-        assert img.height >= 1500
+        assert 1050 <= img.height <= 1450
+
+
+def test_game_icon_loader_safety_and_fallback(monkeypatch: Any, tmp_path: Path) -> None:
+    """校验 PE 图标只读提取的安全边界（拦截 UNC/非白名单可执行文件）及内置图标回退。"""
+    import stella_gacha.analytics.share_card as share_card_mod
+
+    assert extract_icon_from_pe_readonly(Path(r"\\attacker.invalid\share\xtlr.exe")) is None
+    assert extract_icon_from_pe_readonly(Path(r"C:\Windows\System32\notepad.exe")) is None
+
+    # 模拟未安装游戏环境：应干净回退至内置 assets/stella_gacha.ico
+    monkeypatch.setattr(share_card_mod, "discover_local_game_executables", lambda: [])
+    ico = load_game_brand_icon(use_cache=False)
+    assert ico is not None
+    assert ico.width >= 32 and ico.height >= 32
+
+    # 模拟完全无外部图标资源时，渲染器仍可通过矢量兜底正常出图
+    paths = get_app_paths(data_dir=tmp_path / "data")
+    config = ConfigLoader(paths).load()
+    monkeypatch.setattr(share_card_mod, "load_game_brand_icon", lambda **_kw: None)
+    img = ShareCardRenderer().render(LuckEngine(config, simulations=500).evaluate([]))
+    assert img.width == CANVAS_WIDTH

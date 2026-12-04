@@ -6,6 +6,10 @@ import contextlib
 import io
 import os
 import sys
+from pathlib import Path
+
+_DLL_DIR_HANDLES: list[object] = []
+_PRELOADED_DLLS: list[object] = []
 
 
 def prepare_stdio() -> None:
@@ -26,6 +30,53 @@ def prepare_stdio() -> None:
 prepare_stdio()
 
 
+def _prepare_frozen_windows_dlls() -> None:
+    """冻结态下锁定内置 VC++ 运行库与 Qt DLL 目录，避免目标机旧运行库或 PATH 污染。"""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    meipass_raw = getattr(sys, "_MEIPASS", "")
+    base_dir = Path(meipass_raw) if meipass_raw else Path(sys.executable).resolve().parent
+    if not base_dir.is_dir():
+        return
+
+    dll_dirs = [base_dir, base_dir / "shiboken6", base_dir / "PySide6"]
+    existing_dirs = [d for d in dll_dirs if d.is_dir()]
+    add_dll_dir = getattr(os, "add_dll_directory", None)
+    if callable(add_dll_dir):
+        for d in existing_dirs:
+            with contextlib.suppress(OSError):
+                _DLL_DIR_HANDLES.append(add_dll_dir(str(d)))
+
+    prefix = os.pathsep.join(str(d) for d in existing_dirs)
+    if prefix:
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{prefix}{os.pathsep}{old_path}" if old_path else prefix
+
+    plugins_dir = base_dir / "PySide6" / "plugins"
+    if plugins_dir.is_dir():
+        os.environ["QT_PLUGIN_PATH"] = str(plugins_dir)
+        os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
+
+    import ctypes
+
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return
+    for dll_name in (
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+        "msvcp140_codecvt_ids.dll",
+        "concrt140.dll",
+    ):
+        cand = base_dir / dll_name
+        if cand.is_file():
+            with contextlib.suppress(OSError):
+                _PRELOADED_DLLS.append(win_dll(str(cand)))
+
+
 def _set_windows_app_user_model_id() -> None:
     """在 Windows 上声明独立 AppUserModelID，确保任务栏显示专属星辉图标而非 pythonw 默认图标。"""
     if os.name != "nt":
@@ -41,6 +92,7 @@ def _set_windows_app_user_model_id() -> None:
 def main() -> int:
     """启动《星塔旅人》本地抽卡分析与欧非评估桌面软件。"""
     prepare_stdio()
+    _prepare_frozen_windows_dlls()
     _set_windows_app_user_model_id()
 
     # 必须在构造 QApplication 之前应用持久化的 QT_SCALE_FACTOR，保证原生向量级高清缩放

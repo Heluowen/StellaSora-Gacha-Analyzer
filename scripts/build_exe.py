@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 from PyInstaller.__main__ import run as pyinstaller_run
@@ -119,11 +121,119 @@ def _build_inno_installer() -> Path | None:
     return expected
 
 
+VCPP_RUNTIME_DLLS: tuple[str, ...] = (
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "msvcp140_codecvt_ids.dll",
+    "concrt140.dll",
+)
+
+
 def _configure_utf8_stdio() -> None:
     """在英文 Windows CI（cp1252）下强制启用 UTF-8 控制台输出，避免中文日志报错。"""
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+@contextlib.contextmanager
+def _sanitized_pyinstaller_path() -> Iterator[None]:
+    """构建期隔离 PATH，防止本机 Anaconda / 外部 Qt / 旧 SDK 目录向 _internal 注入冲突 DLL。"""
+    old_path = os.environ.get("PATH", "")
+    win_dir = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+    clean_entries = [
+        Path(sys.executable).resolve().parent,
+        Path(sys.base_prefix).resolve(),
+        Path(sys.base_prefix).resolve() / "DLLs",
+        win_dir / "System32",
+        win_dir,
+        win_dir / "System32" / "Wbem",
+    ]
+    clean_path = os.pathsep.join(str(p) for p in clean_entries if p.is_dir())
+    os.environ["PATH"] = clean_path
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = old_path
+
+
+def _sanitize_and_unify_bundle_dlls(bundle_dir: Path) -> None:
+    """清理误打包的系统 UCRT 桩文件并统一 _internal 内唯一一套自洽的 PySide6 VC++ 运行库。"""
+    internal_dir = bundle_dir / "_internal"
+    if not internal_dir.is_dir():
+        return
+
+    # 1. 删除全部 Windows 10/11 系统自带 UCRT / API-Set 桩（混装异版本会引发 QtCore 找不到指定程序）
+    removed_ucrt = 0
+    for dll in list(internal_dir.rglob("*.dll")):
+        low = dll.name.lower()
+        if low == "ucrtbase.dll" or low.startswith("api-ms-win-"):
+            dll.unlink(missing_ok=True)
+            removed_ucrt += 1
+
+    # 2. 用 PySide6 官方 wheel 内建的统一版 VC++ 运行库覆盖 _internal 根目录，并删除子目录冲突副本
+    pyside_spec = importlib.util.find_spec("PySide6")
+    if pyside_spec is None or pyside_spec.origin is None:
+        raise RuntimeError("构建环境缺少 PySide6，无法提取统一 VC++ 运行库")
+    pyside_pkg = Path(pyside_spec.origin).resolve().parent
+
+    unified: list[str] = []
+    for dll_name in VCPP_RUNTIME_DLLS:
+        src = pyside_pkg / dll_name
+        if not src.is_file():
+            # 大小写不敏感查找
+            matched = next(
+                (p for p in pyside_pkg.iterdir() if p.is_file() and p.name.lower() == dll_name),
+                None,
+            )
+            src = matched if matched is not None else src
+        if src.is_file():
+            # 先删去大小写不同名的旧文件，避免 Windows 同目录残留
+            for existing in list(internal_dir.iterdir()):
+                if existing.is_file() and existing.name.lower() == dll_name:
+                    existing.unlink(missing_ok=True)
+            shutil.copy2(src, internal_dir / dll_name)
+            unified.append(dll_name)
+
+    removed_dups = 0
+    vc_lower = set(VCPP_RUNTIME_DLLS)
+    for sub_name in ("PySide6", "shiboken6"):
+        sub_dir = internal_dir / sub_name
+        if not sub_dir.is_dir():
+            continue
+        for dll in list(sub_dir.iterdir()):
+            if dll.is_file() and dll.name.lower() in vc_lower:
+                dll.unlink(missing_ok=True)
+                removed_dups += 1
+
+    # 3. 强门禁校验：确认零 UCRT/API-Set 残留、核心 VC++ 齐备且无子目录冲突副本
+    stray_ucrt = [
+        p.name
+        for p in internal_dir.rglob("*.dll")
+        if p.name.lower() == "ucrtbase.dll" or p.name.lower().startswith("api-ms-win-")
+    ]
+    if stray_ucrt:
+        raise RuntimeError(f"检测到残留系统 UCRT/API-Set DLL：{stray_ucrt[:5]}")
+
+    required_core = (
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+    )
+    missing_vc = [name for name in required_core if not (internal_dir / name).is_file()]
+    if missing_vc:
+        raise RuntimeError(f"统一 VC++ 运行库缺失关键文件：{missing_vc}")
+
+    print(
+        f"DLL 净化完成：移除 UCRT/API-Set 桩 {removed_ucrt} 个、"
+        f"清理 Qt 子目录冲突 VC++ 副本 {removed_dups} 个、"
+        f"统一内置 VC++ 运行库 {len(unified)} 个。"
+    )
 
 
 def main() -> int:
@@ -227,7 +337,8 @@ def main() -> int:
     if args.onefile:
         pyi_args.append("--onefile")
 
-    pyinstaller_run(pyi_args)
+    with _sanitized_pyinstaller_path():
+        pyinstaller_run(pyi_args)
 
     artifacts: list[Path] = []
     if args.onefile:
@@ -235,6 +346,7 @@ def main() -> int:
         artifacts.append(exe_file)
     else:
         bundle_dir = DIST_DIR / APP_NAME
+        _sanitize_and_unify_bundle_dlls(bundle_dir)
         for doc_name in ("LICENSE", "README.md"):
             src_doc = ROOT_DIR / doc_name
             if src_doc.exists():
