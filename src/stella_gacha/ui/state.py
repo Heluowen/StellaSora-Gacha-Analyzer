@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from PySide6.QtCore import QObject, Signal
 
 from stella_gacha.analytics.luck_engine import LuckEngine, LuckReport
@@ -23,6 +21,7 @@ from stella_gacha.models.schema import (
     Region,
 )
 from stella_gacha.paths import AppPaths, get_app_paths
+from stella_gacha.ui.scaling import DEFAULT_UI_SCALE, clamp_ui_scale
 
 
 class AppState(QObject):
@@ -34,6 +33,7 @@ class AppState(QObject):
     theme_changed = Signal(str)
     hide_uid_changed = Signal(bool)
     page_animation_changed = Signal(bool)
+    ui_scale_changed = Signal(float)
     navigate_requested = Signal(str)
 
     def __init__(
@@ -251,11 +251,14 @@ class AppState(QObject):
         self.db.set_setting("page_switch_animation", flag)
         self.page_animation_changed.emit(flag)
 
-    def get_saved_game_dir(self) -> Path | None:
-        raw = self.db.get_setting("custom_game_dir")
-        if isinstance(raw, str) and raw.strip():
-            return Path(raw.strip())
-        return None
+    def get_ui_scale(self) -> float:
+        raw = self.db.get_setting("ui_scale", DEFAULT_UI_SCALE)
+        return clamp_ui_scale(raw)
 
-    def set_saved_game_dir(self, path: Path | None) -> None:
-        self.db.set_setting("custom_game_dir", str(path) if path is not None else "")
+    def set_ui_scale(self, scale: float) -> float:
+        clamped = clamp_ui_scale(scale)
+        if abs(self.get_ui_scale() - clamped) < 0.001:
+            return clamped
+        self.db.set_setting("ui_scale", clamped)
+        self.ui_scale_changed.emit(clamped)
+        return clamped

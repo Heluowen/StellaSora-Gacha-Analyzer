@@ -10,4 +10,4 @@ If Not fso.FileExists(pyw) Then
 End If
 shell.CurrentDirectory = rootDir
 shell.Environment("Process")("PYTHONUTF8") = "1"
-shell.Run """" & pyw & """ -m stella_gacha", 0, False
+shell.Run """" & pyw & """ -P -s -m stella_gacha", 0, False

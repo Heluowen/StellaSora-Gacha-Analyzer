@@ -50,11 +50,6 @@ def test_default_configs_load_and_validate(tmp_path: Path) -> None:
     assert beginner_rule.hard_pity == 30
     assert beginner_rule.max_pulls == 30
 
-    # 校验 api_profile 配置加载成功
-    assert bundle.api_profile.profile_name == "stella_sora_default"
-    assert bundle.api_profile.pagination.pool_code_map[PoolType.LIMITED_TREKKER] == "11"
-    assert "authkey" in bundle.api_profile.url_extraction.sensitive_query_params
-
 
 def test_config_override_merge_validation_and_reset(tmp_path: Path) -> None:
     paths = get_app_paths(data_dir=tmp_path / "data")

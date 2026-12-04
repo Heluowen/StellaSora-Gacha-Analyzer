@@ -1,12 +1,18 @@
-"""Phase 4 UI 冒烟与交互链路测试：主窗口启动、六页切换、示例导入、主题切换与历史校对。"""
+"""UI 冒烟、全局等比例缩放与发布资源验证测试。"""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
 from stella_gacha.paths import get_app_paths
 from stella_gacha.ui.main_window import MainWindow
+from stella_gacha.ui.scaling import (
+    UI_SCALE_PRESETS,
+    configure_startup_qt_scale,
+    read_persisted_ui_scale,
+)
 from stella_gacha.ui.state import AppState
 
 
@@ -29,8 +35,7 @@ def test_main_window_startup_navigation_and_sample_import(
         assert ani_info.deltaY == 14
     for route in ("analytics", "collector", "luck_report", "history", "settings", "dashboard"):
         window.navigate_to(route)
-    qtbot.wait(180)
-    assert window.dashboard_page.pos().y() == 0
+    qtbot.waitUntil(lambda: window.dashboard_page.pos().y() == 0, timeout=1000)
 
     # 支持在设置页关闭/开启页面切换动画并持久化
     window.settings_page.page_ani_switch.setChecked(False)
@@ -49,7 +54,7 @@ def test_main_window_startup_navigation_and_sample_import(
     assert window.dashboard_page.kpi_total.value_label.text() == "40 抽"
     assert window.history_page.table.rowCount() == 40
     assert len(state.list_snapshots()) == 1
-    assert window.luck_report_page.title_lbl.text() != "尚未启程的旅人"
+    assert window.luck_report_page.title_lbl.text() != "尚未启程"
 
     # 4. 筛选历史记录（仅 5★）
     window.history_page.rarity_filter.setCurrentIndex(1)
@@ -61,7 +66,64 @@ def test_main_window_startup_navigation_and_sample_import(
     state.set_theme_mode("dark")
     assert state.get_theme_mode() == "dark"
 
-    # 6. 关闭释放 SQLite
+    window.close()
+
+
+def test_app_wide_ui_scaling_fonts_icons_persistence_and_startup_env(
+    qtbot: Any,
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """验证全局等比例缩放：字体、按钮图标、KPI 图标、星辉徽章、设置微调与启动环境变量。"""
+    paths = get_app_paths(data_dir=tmp_path / "data")
+    state = AppState(paths=paths, simulations=2_000)
+    window = MainWindow(state)
+    qtbot.addWidget(window)
+
+    base_title_px = window.dashboard_page.hero_title.font().pixelSize()
+    base_btn_icon_w = window.dashboard_page.sync_btn.iconSize().width()
+    base_kpi_icon_w = window.dashboard_page.kpi_total.icon_widget.width()
+    base_crest_w = window.dashboard_page.hero_crest.width()
+
+    # 1. 通过设置页下拉框放大至 150% -> 字体、按钮图标、KPI 图标、星辉徽章等比例放大
+    idx_150 = UI_SCALE_PRESETS.index(1.5)
+    window.settings_page.scale_combo.setCurrentIndex(idx_150)
+    assert state.get_ui_scale() == 1.5
+    assert read_persisted_ui_scale(paths.db_path) == 1.5
+    assert window.dashboard_page.hero_title.font().pixelSize() == round(base_title_px * 1.5)
+    assert window.dashboard_page.sync_btn.iconSize().width() == round(base_btn_icon_w * 1.5)
+    assert window.dashboard_page.kpi_total.icon_widget.width() == round(base_kpi_icon_w * 1.5)
+    assert window.dashboard_page.hero_crest.width() == round(base_crest_w * 1.5)
+
+    # 2. 切换主题后缩放倍率不丢失、不漂移
+    state.set_theme_mode("light")
+    assert window.dashboard_page.hero_title.font().pixelSize() == round(base_title_px * 1.5)
+    assert window.dashboard_page.sync_btn.iconSize().width() == round(base_btn_icon_w * 1.5)
+
+    # 3. 通过缩小按钮步进至 125%，再缩回 75% 与恢复 100% 均精准还原无漂移
+    window.settings_page.scale_down_btn.click()
+    assert state.get_ui_scale() == 1.25
+    window.settings_page.scale_combo.setCurrentIndex(UI_SCALE_PRESETS.index(0.75))
+    assert state.get_ui_scale() == 0.75
+    assert window.dashboard_page.hero_crest.width() == round(base_crest_w * 0.75)
+
+    window.settings_page.scale_combo.setCurrentIndex(UI_SCALE_PRESETS.index(1.0))
+    assert state.get_ui_scale() == 1.0
+    assert window.dashboard_page.hero_title.font().pixelSize() == base_title_px
+    assert window.dashboard_page.sync_btn.iconSize().width() == base_btn_icon_w
+    assert window.dashboard_page.kpi_total.icon_widget.width() == base_kpi_icon_w
+    assert window.dashboard_page.hero_crest.width() == base_crest_w
+
+    # 4. 验证启动前 configure_startup_qt_scale 正确写入与清除 QT_SCALE_FACTOR
+    monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
+    state.set_ui_scale(1.25)
+    assert configure_startup_qt_scale(paths.db_path) == 1.25
+    assert os.environ.get("QT_SCALE_FACTOR") == "1.25"
+
+    state.set_ui_scale(1.0)
+    assert configure_startup_qt_scale(paths.db_path) == 1.0
+    assert "QT_SCALE_FACTOR" not in os.environ
+
     window.close()
 
 

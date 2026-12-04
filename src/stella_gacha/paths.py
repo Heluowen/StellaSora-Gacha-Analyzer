@@ -13,6 +13,14 @@ DATA_DIR_ENV_VAR = "STELLA_GACHA_DATA_DIR"
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
+def is_unc_or_device_path(raw: str | Path) -> bool:
+    """判定路径是否为 Windows UNC 网络路径、设备路径或 file: URI（防范出站 SMB 认证外泄）。"""
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return False
+    return cleaned.lower().startswith(("\\\\", "//", "file:"))
+
+
 def sanitize_filename_token(raw: str, *, fallback: str = "account", max_len: int = 48) -> str:
     """将 UID 等外部标识清洗为安全文件名片段，仅保留 [A-Za-z0-9_-] 防止路径穿越。"""
     cleaned = _SAFE_FILENAME_RE.sub("_", raw.strip()).strip("_-")
@@ -22,8 +30,8 @@ def sanitize_filename_token(raw: str, *, fallback: str = "account", max_len: int
 
 
 def restrict_path_to_current_user(path: Path) -> None:
-    """将敏感文件/目录权限限制为仅当前用户访问（POSIX chmod + Win32 DACL，零 subprocess）。"""
-    if not path.exists():
+    """将敏感文件/目录权限限制为仅当前用户访问（POSIX chmod + Win32 DACL，跳过符号链接）。"""
+    if path.is_symlink() or not path.exists():
         return
     if os.name != "nt":
         with contextlib.suppress(OSError):
@@ -96,9 +104,9 @@ def _detect_bundle_root() -> Path:
 
 
 def _detect_default_data_dir(bundle_root: Path) -> Path:
-    """定位默认可写数据目录（支持环境变量覆盖与便携模式）。"""
+    """定位默认可写数据目录（支持本地环境变量覆盖，显式拒绝 UNC 网络路径）。"""
     env_override = os.environ.get(DATA_DIR_ENV_VAR)
-    if env_override:
+    if env_override and not is_unc_or_device_path(env_override):
         return Path(env_override).expanduser().resolve()
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent / "data"

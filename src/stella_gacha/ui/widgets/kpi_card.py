@@ -18,7 +18,7 @@ from stella_gacha.ui.widgets.starlight_art import GlowPityBar
 
 
 class BadgeLabel(QLabel):
-    """圆角发光胶囊徽标（UP / 歪 / 硬保底 / 规则标签）。"""
+    """圆角发光胶囊徽标（UP / 歪 / 硬保底 / 规则标签），支持等比例缩放。"""
 
     def __init__(
         self,
@@ -30,16 +30,27 @@ class BadgeLabel(QLabel):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(text, parent)
+        self._bg_rgba = bg_rgba
+        self._fg_hex = fg_hex
+        self._border_rgba = border_rgba
+        self.setProperty("_stella_skip_auto_scale", True)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.apply_scale(1.0)
+
+    def apply_scale(self, ratio: float) -> None:
+        px = max(9, round(12 * ratio))
+        pad_v = max(1, round(2 * ratio))
+        pad_h = max(6, round(10 * ratio))
+        radius = max(6, round(10 * ratio))
         self.setStyleSheet(
             f"""
             QLabel {{
-                background-color: {bg_rgba};
-                color: {fg_hex};
-                border: 1px solid {border_rgba};
-                border-radius: 10px;
-                padding: 2px 10px;
-                font-size: 12px;
+                background-color: {self._bg_rgba};
+                color: {self._fg_hex};
+                border: 1px solid {self._border_rgba};
+                border-radius: {radius}px;
+                padding: {pad_v}px {pad_h}px;
+                font-size: {px}px;
                 font-weight: 600;
             }}
             """
@@ -47,7 +58,7 @@ class BadgeLabel(QLabel):
 
 
 class KpiMetricCard(CardWidget):
-    """升级版 KPI 指标卡片：双色顶部微光条 + 圆形图标徽章 + 醒目数值。"""
+    """核心 KPI 指标卡片：顶部微光条 + 圆形图标徽章 + 数值，支持等比例缩放。"""
 
     def __init__(
         self,
@@ -59,51 +70,32 @@ class KpiMetricCard(CardWidget):
         accent_end_hex: str | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(124)
-        end_hex = accent_end_hex or accent_hex
+        self._accent_hex = accent_hex
+        self._end_hex = accent_end_hex or accent_hex
+        self._base_min_height = 118
+        self.setMinimumHeight(self._base_min_height)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 14, 18, 16)
+        layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(6)
 
-        # 顶部渐变微光短条
-        accent = QFrame(self)
-        accent.setFixedSize(48, 4)
-        accent.setStyleSheet(
-            f"""
-            background: qlineargradient(
-                x1:0, y1:0, x2:1, y2:0,
-                stop:0 {accent_hex}, stop:1 {end_hex}
-            );
-            border-radius: 2px;
-            """
-        )
-        layout.addWidget(accent, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._accent = QFrame(self)
+        self._accent.setProperty("_stella_skip_auto_scale", True)
+        layout.addWidget(self._accent, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        # 标题 + 右侧微光圆形图标徽章
         top_row = QHBoxLayout()
         top_row.setContentsMargins(0, 2, 0, 0)
         self.title_label = CaptionLabel(title, self)
         top_row.addWidget(self.title_label)
         top_row.addStretch(1)
 
-        icon_holder = QFrame(self)
-        icon_holder.setFixedSize(32, 32)
-        icon_holder.setStyleSheet(
-            f"""
-            QFrame {{
-                background-color: rgba(139, 92, 246, 26);
-                border: 1px solid {accent_hex};
-                border-radius: 16px;
-            }}
-            """
-        )
-        ih_layout = QHBoxLayout(icon_holder)
-        ih_layout.setContentsMargins(7, 7, 7, 7)
-        icon_widget = IconWidget(icon, icon_holder)
-        icon_widget.setFixedSize(16, 16)
-        ih_layout.addWidget(icon_widget)
-        top_row.addWidget(icon_holder)
+        self._icon_holder = QFrame(self)
+        self._icon_holder.setProperty("_stella_skip_auto_scale", True)
+        self._ih_layout = QHBoxLayout(self._icon_holder)
+        self.icon_widget = IconWidget(icon, self._icon_holder)
+        self.icon_widget.setProperty("_stella_skip_auto_scale", True)
+        self._ih_layout.addWidget(self.icon_widget)
+        top_row.addWidget(self._icon_holder)
         layout.addLayout(top_row)
 
         self.value_label = TitleLabel("--", self)
@@ -115,6 +107,39 @@ class KpiMetricCard(CardWidget):
         layout.addWidget(self.sub_label)
         layout.addStretch(1)
 
+        self.apply_scale(1.0)
+
+    def apply_scale(self, ratio: float) -> None:
+        self.setMinimumHeight(max(86, round(self._base_min_height * ratio)))
+        acc_w = max(28, round(48 * ratio))
+        acc_h = max(3, round(4 * ratio))
+        self._accent.setFixedSize(acc_w, acc_h)
+        self._accent.setStyleSheet(
+            f"""
+            background: qlineargradient(
+                x1:0, y1:0, x2:1, y2:0,
+                stop:0 {self._accent_hex}, stop:1 {self._end_hex}
+            );
+            border-radius: {max(1, acc_h // 2)}px;
+            """
+        )
+
+        holder_sz = max(22, round(32 * ratio))
+        icon_sz = max(12, round(16 * ratio))
+        pad = max(3, (holder_sz - icon_sz) // 2)
+        self._icon_holder.setFixedSize(holder_sz, holder_sz)
+        self._icon_holder.setStyleSheet(
+            f"""
+            QFrame {{
+                background-color: rgba(139, 92, 246, 26);
+                border: 1px solid {self._accent_hex};
+                border-radius: {holder_sz // 2}px;
+            }}
+            """
+        )
+        self._ih_layout.setContentsMargins(pad, pad, pad, pad)
+        self.icon_widget.setFixedSize(icon_sz, icon_sz)
+
     def set_metric(self, value: str, subtitle: str = "", value_color: str | None = None) -> None:
         self.value_label.setText(value)
         self.sub_label.setText(subtitle)
@@ -125,7 +150,7 @@ class KpiMetricCard(CardWidget):
 
 
 class PityTrackCard(CardWidget):
-    """升级版双轨保底 / 120 井发光仪表卡片（带刻度发光进度条 + 规则胶囊标签）。"""
+    """双轨保底 / 120 井发光仪表卡片，支持等比例缩放。"""
 
     def __init__(
         self,
@@ -134,14 +159,16 @@ class PityTrackCard(CardWidget):
         gradient_end: str = "#F6C85F",
         parent: QWidget | None = None,
         *,
-        tag_text: str = "保底轨道",
+        tag_text: str = "保底",
         ticks: tuple[int, ...] = (),
     ) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(118)
+        self._gradient_end = gradient_end
+        self._base_min_height = 112
+        self.setMinimumHeight(self._base_min_height)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setContentsMargins(18, 14, 18, 14)
         layout.setSpacing(8)
 
         header = QHBoxLayout()
@@ -156,7 +183,7 @@ class PityTrackCard(CardWidget):
             parent=self,
         )
         self.count_label = BodyLabel("0 / 160", self)
-        self.count_label.setStyleSheet(f"font-weight: 800; color: {gradient_end}; font-size: 15px;")
+        self.count_label.setProperty("_stella_skip_auto_scale", True)
 
         header.addWidget(self.title_label)
         header.addWidget(self.tag_badge)
@@ -174,13 +201,22 @@ class PityTrackCard(CardWidget):
 
         footer = QHBoxLayout()
         footer.setContentsMargins(0, 0, 0, 0)
-        self.detail_label = CaptionLabel("暂无抽取进度", self)
+        self.detail_label = CaptionLabel("暂无记录", self)
         self.detail_label.setTextFormat(Qt.TextFormat.PlainText)
         self.percent_label = CaptionLabel("0%", self)
         self.percent_label.setStyleSheet("font-weight: 700; color: #94A3B8;")
         footer.addWidget(self.detail_label, stretch=1)
         footer.addWidget(self.percent_label)
         layout.addLayout(footer)
+
+        self.apply_scale(1.0)
+
+    def apply_scale(self, ratio: float) -> None:
+        self.setMinimumHeight(max(84, round(self._base_min_height * ratio)))
+        px = max(11, round(15 * ratio))
+        self.count_label.setStyleSheet(
+            f"font-weight: 800; color: {self._gradient_end}; font-size: {px}px;"
+        )
 
     def set_progress(self, current: int, limit: int, detail: str) -> None:
         safe_limit = max(1, limit)

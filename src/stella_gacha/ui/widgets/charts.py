@@ -1,4 +1,4 @@
-"""深浅色主题同步的 Matplotlib 嵌入式图表控件（环形图 / 柱状图 / 四维雷达图 / 走势折线图）。"""
+"""深浅色主题与缩放同步的 Matplotlib 嵌入式图表控件（环形图 / 柱状图 / 雷达图 / 走势图）。"""
 
 from __future__ import annotations
 
@@ -47,19 +47,30 @@ def _palette() -> dict[str, str]:
 
 
 class FluentChartCanvas(QWidget):
-    """封装 Matplotlib FigureCanvas，支持深浅色主题实时同步重绘。"""
+    """封装 Matplotlib FigureCanvas，支持深浅色主题与全局缩放实时同步重绘。"""
 
     def __init__(self, *, min_height: int = 260, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._base_min_height = min_height
+        self._scale = 1.0
+        self.setProperty("_stella_skip_auto_scale", True)
         self.setMinimumHeight(min_height)
         self.figure = Figure(figsize=(5.2, 3.2), dpi=100)
         self.figure.patch.set_alpha(0.0)
         self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setProperty("_stella_skip_auto_scale", True)
         self.canvas.setStyleSheet("background: transparent;")
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.canvas)
+
+    def apply_scale(self, ratio: float) -> None:
+        self._scale = ratio
+        self.setMinimumHeight(max(160, round(self._base_min_height * ratio)))
+
+    def _fs(self, base: float) -> float:
+        return max(6.5, round(base * self._scale, 1))
 
     def _clear_empty(self, title: str, placeholder: str) -> None:
         pal = _palette()
@@ -67,7 +78,7 @@ class FluentChartCanvas(QWidget):
         ax = self.figure.add_subplot(111)
         ax.set_facecolor("none")
         ax.axis("off")
-        ax.set_title(title, color=pal["fg"], fontsize=11, fontweight="bold", pad=8)
+        ax.set_title(title, color=pal["fg"], fontsize=self._fs(11), fontweight="bold", pad=8)
         ax.text(
             0.5,
             0.5,
@@ -75,7 +86,7 @@ class FluentChartCanvas(QWidget):
             ha="center",
             va="center",
             color=pal["muted"],
-            fontsize=10,
+            fontsize=self._fs(10),
             transform=ax.transAxes,
         )
         self.canvas.draw_idle()
@@ -83,7 +94,7 @@ class FluentChartCanvas(QWidget):
     def draw_rarity_donut(self, five: int, four: int, three: int) -> None:
         total = five + four + three
         if total <= 0:
-            self._clear_empty("稀有度分布", "暂无招募数据")
+            self._clear_empty("稀有度", "暂无数据")
             return
 
         pal = _palette()
@@ -93,9 +104,9 @@ class FluentChartCanvas(QWidget):
 
         values = [five, four, three]
         labels = [
-            f"5★ ({five} / {five / total * 100:.2f}%)",
-            f"4★ ({four} / {four / total * 100:.1f}%)",
-            f"3★ ({three} / {three / total * 100:.1f}%)",
+            f"5★ {five} ({five / total * 100:.2f}%)",
+            f"4★ {four} ({four / total * 100:.1f}%)",
+            f"3★ {three} ({three / total * 100:.1f}%)",
         ]
         colors = ["#F6C85F", "#A78BFA", "#38BDF8"]
 
@@ -113,7 +124,7 @@ class FluentChartCanvas(QWidget):
             ha="center",
             va="center",
             color=pal["fg"],
-            fontsize=16,
+            fontsize=self._fs(16),
             fontweight="bold",
         )
         ax.text(
@@ -123,7 +134,7 @@ class FluentChartCanvas(QWidget):
             ha="center",
             va="center",
             color=pal["muted"],
-            fontsize=9,
+            fontsize=self._fs(9),
         )
         ax.legend(
             wedges,
@@ -132,9 +143,9 @@ class FluentChartCanvas(QWidget):
             bbox_to_anchor=(0.94, 0.5),
             frameon=False,
             labelcolor=pal["fg"],
-            fontsize=9,
+            fontsize=self._fs(9),
         )
-        ax.set_title("稀有度占比", color=pal["fg"], fontsize=11, fontweight="bold", pad=6)
+        ax.set_title("稀有度", color=pal["fg"], fontsize=self._fs(11), fontweight="bold", pad=6)
         self.figure.subplots_adjust(left=0.02, right=0.62, top=0.88, bottom=0.06)
         self.canvas.draw_idle()
 
@@ -145,7 +156,7 @@ class FluentChartCanvas(QWidget):
         expected_pulls: float,
     ) -> None:
         if not history:
-            self._clear_empty("历次五星出金间隔", "暂无五星出货记录")
+            self._clear_empty("出金间隔", "暂无五星")
             return
 
         pal = _palette()
@@ -170,7 +181,7 @@ class FluentChartCanvas(QWidget):
             color="#A78BFA",
             linestyle="--",
             linewidth=1.3,
-            label=f"理论期望 {expected_pulls:.1f} 抽",
+            label=f"期望 {expected_pulls:.1f}",
             zorder=4,
         )
         for bar, val in zip(bars, heights, strict=True):
@@ -181,22 +192,24 @@ class FluentChartCanvas(QWidget):
                 ha="center",
                 va="bottom",
                 color=pal["fg"],
-                fontsize=8,
+                fontsize=self._fs(8),
             )
 
         ax.set_xticks(xs)
-        ax.set_xticklabels(labels, rotation=24, ha="right", color=pal["muted"], fontsize=8)
-        ax.tick_params(axis="y", colors=pal["muted"], labelsize=8)
+        ax.set_xticklabels(
+            labels, rotation=24, ha="right", color=pal["muted"], fontsize=self._fs(8)
+        )
+        ax.tick_params(axis="y", colors=pal["muted"], labelsize=self._fs(8))
         ax.grid(axis="y", color=pal["grid"], linestyle=":", alpha=0.6, zorder=0)
         for side in ("top", "right"):
             ax.spines[side].set_visible(False)
         for side in ("left", "bottom"):
             ax.spines[side].set_color(pal["spine"])
-        ax.set_ylabel("抽数", color=pal["muted"], fontsize=9)
+        ax.set_ylabel("抽数", color=pal["muted"], fontsize=self._fs(9))
         ax.set_title(
-            "历次出金间隔（近 15 金）", color=pal["fg"], fontsize=11, fontweight="bold", pad=8
+            "出金间隔（近 15 金）", color=pal["fg"], fontsize=self._fs(11), fontweight="bold", pad=8
         )
-        ax.legend(frameon=False, labelcolor=pal["fg"], fontsize=8, loc="upper right")
+        ax.legend(frameon=False, labelcolor=pal["fg"], fontsize=self._fs(8), loc="upper right")
         self.figure.tight_layout()
         self.canvas.draw_idle()
 
@@ -209,10 +222,10 @@ class FluentChartCanvas(QWidget):
         ax.set_theta_direction(-1)
 
         labels = [
-            f"出金频率\n{dims.gold_frequency:.1f}",
-            f"定向不歪\n{dims.rate_up_accuracy:.1f}",
-            f"避保底力\n{dims.pity_avoidance:.1f}",
-            f"紫光手气\n{dims.four_star_luck:.1f}",
+            f"出金\n{dims.gold_frequency:.1f}",
+            f"不歪\n{dims.rate_up_accuracy:.1f}",
+            f"避保底\n{dims.pity_avoidance:.1f}",
+            f"四星\n{dims.four_star_luck:.1f}",
         ]
         values = [
             dims.gold_frequency,
@@ -226,15 +239,15 @@ class FluentChartCanvas(QWidget):
 
         ax.plot(closed_angles, closed_values, color=accent_hex, linewidth=2.2)
         ax.fill(closed_angles, closed_values, color=accent_hex, alpha=0.28)
-        ax.scatter(angles, values, color="#F6C85F", s=42, zorder=5)
+        ax.scatter(angles, values, color="#F6C85F", s=max(24, round(42 * self._scale)), zorder=5)
 
         ax.set_ylim(0, 100)
         ax.set_yticks([25, 50, 75, 100])
-        ax.set_yticklabels(["25", "50", "75", "100"], color=pal["muted"], fontsize=7)
+        ax.set_yticklabels(["25", "50", "75", "100"], color=pal["muted"], fontsize=self._fs(7))
         ax.set_rlabel_position(45)
         ax.set_xticks(angles)
-        ax.set_xticklabels(labels, color=pal["fg"], fontsize=9, fontweight="bold")
-        ax.tick_params(axis="x", pad=16)
+        ax.set_xticklabels(labels, color=pal["fg"], fontsize=self._fs(9), fontweight="bold")
+        ax.tick_params(axis="x", pad=round(14 * self._scale))
         ax.grid(color=pal["grid"], linestyle="--", alpha=0.55)
         ax.spines["polar"].set_color(pal["spine"])
         ax.spines["polar"].set_alpha(0.5)
@@ -243,7 +256,7 @@ class FluentChartCanvas(QWidget):
 
     def draw_luck_trend(self, snapshots: Sequence[LuckSnapshot]) -> None:
         if not snapshots:
-            self._clear_empty("账号欧气历史走势", "同步或导入新记录后自动积累历史走势")
+            self._clear_empty("欧气走势", "暂无历史快照")
             return
 
         pal = _palette()
@@ -255,23 +268,31 @@ class FluentChartCanvas(QWidget):
         ys = [s.composite_score for s in snapshots]
         xlabels = [f"{s.total_pulls}抽" for s in snapshots]
 
-        ax.plot(xs, ys, color="#38BDF8", marker="o", linewidth=2.2, markersize=6, zorder=4)
+        ax.plot(
+            xs,
+            ys,
+            color="#38BDF8",
+            marker="o",
+            linewidth=2.2,
+            markersize=max(4, round(6 * self._scale)),
+            zorder=4,
+        )
         ax.fill_between(xs, ys, 0, color="#38BDF8", alpha=0.14, zorder=2)
         ax.axhline(
-            50.0, color="#A78BFA", linestyle="--", linewidth=1.1, alpha=0.7, label="全服中位线 50"
+            50.0, color="#A78BFA", linestyle="--", linewidth=1.1, alpha=0.7, label="中位线 50"
         )
 
         ax.set_ylim(0, 105)
         ax.set_xticks(xs)
-        ax.set_xticklabels(xlabels, color=pal["muted"], fontsize=8)
-        ax.tick_params(axis="y", colors=pal["muted"], labelsize=8)
+        ax.set_xticklabels(xlabels, color=pal["muted"], fontsize=self._fs(8))
+        ax.tick_params(axis="y", colors=pal["muted"], labelsize=self._fs(8))
         ax.grid(axis="y", color=pal["grid"], linestyle=":", alpha=0.6)
         for side in ("top", "right"):
             ax.spines[side].set_visible(False)
         for side in ("left", "bottom"):
             ax.spines[side].set_color(pal["spine"])
-        ax.set_ylabel("欧气评分", color=pal["muted"], fontsize=9)
-        ax.set_title("欧气评分演变趋势", color=pal["fg"], fontsize=11, fontweight="bold", pad=8)
-        ax.legend(frameon=False, labelcolor=pal["fg"], fontsize=8, loc="lower right")
+        ax.set_ylabel("评分", color=pal["muted"], fontsize=self._fs(9))
+        ax.set_title("欧气走势", color=pal["fg"], fontsize=self._fs(11), fontweight="bold", pad=8)
+        ax.legend(frameon=False, labelcolor=pal["fg"], fontsize=self._fs(8), loc="lower right")
         self.figure.tight_layout()
         self.canvas.draw_idle()

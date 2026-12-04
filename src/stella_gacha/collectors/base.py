@@ -18,23 +18,7 @@ from stella_gacha.models.schema import (
 
 
 class CollectorError(Exception):
-    """采集与导入模块通用异常基类。"""
-
-
-class CacheNotFoundError(CollectorError):
-    """未在本地缓存或日志中找到有效的招募记录链接。"""
-
-
-class AuthExpiredError(CollectorError):
-    """抽卡链接中的授权凭据已过期或无效。"""
-
-
-class RateLimitError(CollectorError):
-    """请求触发服务端频率限制且重试次数已耗尽。"""
-
-
-class ApiResponseError(CollectorError):
-    """HTTP 接口返回非预期状态码或数据结构无法解析。"""
+    """采集与导出模块通用异常基类。"""
 
 
 class SyncCancelledError(CollectorError):
@@ -101,6 +85,10 @@ class CollectedPayload(BaseModel):
     masked_source_hint: str = ""
     items: list[RawPullRecord] = Field(default_factory=list)
     early_stopped_pools: list[PoolType] = Field(default_factory=list)
+    # OCR 分钟级归并窗口：pool -> (min_pulled_at, max_pulled_at, has_page_1, has_last_page)
+    ocr_reconcile_windows: dict[PoolType, tuple[str, str, bool, bool]] = Field(
+        default_factory=dict
+    )
 
 
 class SyncPersistResult(BaseModel):

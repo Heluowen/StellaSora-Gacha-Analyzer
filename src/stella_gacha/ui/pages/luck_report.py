@@ -1,4 +1,4 @@
-"""欧非鉴定报告页面：星辉认证 Hero 卡、四维雷达与细项条、历史走势与高清战报实时预览/导出。"""
+"""欧非鉴定报告页面：血统 Hero 卡、四维雷达与细项条、历史走势与战报导出。"""
 
 from __future__ import annotations
 
@@ -40,11 +40,12 @@ from stella_gacha.ui.widgets.starlight_art import (
 
 
 class LuckReportInterface(ScrollArea):
-    """账号欧非智能鉴定与高清战报长图预览/导出页。"""
+    """账号欧非鉴定与战报预览/导出页。"""
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.state = state
+        self._scale = 1.0
         self._last_exported_png: Path | None = None
         self.setObjectName("luck_report_interface")
         self.setWidgetResizable(True)
@@ -56,67 +57,62 @@ class LuckReportInterface(ScrollArea):
         self.setWidget(container)
 
         root = QVBoxLayout(container)
-        root.setContentsMargins(32, 22, 32, 28)
-        root.setSpacing(18)
+        root.setContentsMargins(28, 20, 28, 24)
+        root.setSpacing(16)
 
-        # 顶栏
         head = QHBoxLayout()
-        head.addWidget(TitleLabel("欧非智能鉴定报告", container))
+        head.addWidget(TitleLabel("欧非报告", container))
         head.addStretch(1)
 
-        head.addWidget(CaptionLabel("战报隐藏 UID", container))
+        head.addWidget(CaptionLabel("隐藏 UID", container))
         self.hide_uid_switch = SwitchButton(container)
         self.hide_uid_switch.setChecked(self.state.get_hide_uid())
         self.hide_uid_switch.checkedChanged.connect(self.state.set_hide_uid)
         head.addWidget(self.hide_uid_switch)
 
-        self.open_dir_btn = PushButton(FluentIcon.FOLDER, "打开导出目录", container)
+        self.open_dir_btn = PushButton(FluentIcon.FOLDER, "目录", container)
         self.open_dir_btn.clicked.connect(self._on_open_exports_dir)
         head.addWidget(self.open_dir_btn)
 
-        self.preview_png_btn = PushButton(FluentIcon.VIEW, "预览战报长图", container)
+        self.preview_png_btn = PushButton(FluentIcon.VIEW, "预览", container)
         self.preview_png_btn.clicked.connect(self._on_preview_png)
         head.addWidget(self.preview_png_btn)
 
-        self.export_png_btn = PrimaryPushButton(
-            FluentIcon.PHOTO, "导出高清 PNG 战报长图", container
-        )
+        self.export_png_btn = PrimaryPushButton(FluentIcon.PHOTO, "导出战报", container)
         self.export_png_btn.clicked.connect(self._on_export_png)
         head.addWidget(self.export_png_btn)
         root.addLayout(head)
 
-        # 血统认证星辉 Hero 大卡片
+        # Hero 卡片
         self.hero_banner = StarlightHeroBanner(container)
         h_outer = QVBoxLayout(self.hero_banner)
-        h_outer.setContentsMargins(24, 22, 24, 20)
-        h_outer.setSpacing(14)
+        h_outer.setContentsMargins(22, 18, 22, 18)
+        h_outer.setSpacing(12)
 
         hero_top = QHBoxLayout()
-        hero_top.setSpacing(20)
+        hero_top.setSpacing(18)
 
-        self.grade_crest = StarlightCrestWidget(size=118, parent=self.hero_banner)
+        self.grade_crest = StarlightCrestWidget(size=108, parent=self.hero_banner)
         hero_top.addWidget(self.grade_crest)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(6)
-        cert_tag = CaptionLabel("星辉血统认证  ·  LUCK CERTIFICATE", self.hero_banner)
-        cert_tag.setStyleSheet("color: #A78BFA; font-weight: 700; letter-spacing: 1px;")
-        title_col.addWidget(cert_tag)
+        title_col.setSpacing(8)
+        title_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        self.title_lbl = TitleLabel("尚未启程的旅人", self.hero_banner)
+        self.title_lbl = TitleLabel("尚未启程", self.hero_banner)
         title_col.addWidget(self.title_lbl)
 
         badge_row = QHBoxLayout()
         badge_row.setSpacing(8)
         self.beat_badge = BadgeLabel(
-            "超越全服 50.0% 理论玩家",
+            "超越 50.0%",
             bg_rgba="rgba(139,92,246,42)",
             fg_hex="#A78BFA",
             border_rgba="rgba(139,92,246,140)",
             parent=self.hero_banner,
         )
         self.conf_badge = BadgeLabel(
-            "无抽卡样本",
+            "无样本",
             bg_rgba="rgba(148,163,184,36)",
             fg_hex="#94A3B8",
             border_rgba="rgba(148,163,184,100)",
@@ -131,8 +127,9 @@ class LuckReportInterface(ScrollArea):
         score_col = QVBoxLayout()
         score_col.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.score_lbl = QLabel("50.0 / 100", self.hero_banner)
+        self.score_lbl.setProperty("_stella_skip_auto_scale", True)
         self.score_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self.score_sub_lbl = CaptionLabel("原始分位 50.0 · 50,000 次蒙特卡洛模拟", self.hero_banner)
+        self.score_sub_lbl = CaptionLabel("", self.hero_banner)
         self.score_sub_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         score_col.addWidget(self.score_lbl)
         score_col.addWidget(self.score_sub_lbl)
@@ -145,64 +142,56 @@ class LuckReportInterface(ScrollArea):
         h_outer.addWidget(self.summary_lbl)
         root.addWidget(self.hero_banner)
 
-        # 中部：左四维雷达图 + 右四维细项评分进度条
+        # 中部：左雷达 + 右细项
         mid_row = QHBoxLayout()
-        mid_row.setSpacing(16)
+        mid_row.setSpacing(14)
 
         radar_card = CardWidget(container)
         rl = QVBoxLayout(radar_card)
-        rl.setContentsMargins(18, 16, 18, 16)
-        rl.addWidget(SubtitleLabel("四维血统雷达", radar_card))
-        self.radar_chart = FluentChartCanvas(min_height=290, parent=radar_card)
+        rl.setContentsMargins(16, 14, 16, 14)
+        rl.addWidget(SubtitleLabel("四维雷达", radar_card))
+        self.radar_chart = FluentChartCanvas(min_height=280, parent=radar_card)
         rl.addWidget(self.radar_chart)
         mid_row.addWidget(radar_card, stretch=5)
 
         dims_card = CardWidget(container)
         dl = QVBoxLayout(dims_card)
-        dl.setContentsMargins(20, 18, 20, 18)
-        dl.setSpacing(14)
-        dl.addWidget(SubtitleLabel("四维评分细项拆解", dims_card))
-        self.dim_gold = DimensionScoreRow(
-            "出金频率", "（权重 45%）", "#8B5CF6", "#F6C85F", dims_card
-        )
-        self.dim_up = DimensionScoreRow(
-            "定向不歪", "（权重 30%）", "#10B981", "#34D399", dims_card
-        )
-        self.dim_pity = DimensionScoreRow(
-            "避保底力", "（权重 15%）", "#0EA5E9", "#38BDF8", dims_card
-        )
-        self.dim_four = DimensionScoreRow(
-            "紫光手气", "（权重 10%）", "#A855F7", "#F472B6", dims_card
-        )
+        dl.setContentsMargins(18, 16, 18, 16)
+        dl.setSpacing(12)
+        dl.addWidget(SubtitleLabel("维度评分", dims_card))
+        self.dim_gold = DimensionScoreRow("出金频率", "45%", "#8B5CF6", "#F6C85F", dims_card)
+        self.dim_up = DimensionScoreRow("定向不歪", "30%", "#10B981", "#34D399", dims_card)
+        self.dim_pity = DimensionScoreRow("避保底力", "15%", "#0EA5E9", "#38BDF8", dims_card)
+        self.dim_four = DimensionScoreRow("四星手气", "10%", "#A855F7", "#F472B6", dims_card)
         for row in (self.dim_gold, self.dim_up, self.dim_pity, self.dim_four):
             dl.addWidget(row)
         dl.addStretch(1)
         mid_row.addWidget(dims_card, stretch=5)
         root.addLayout(mid_row)
 
-        # 账号欧气历史走势全宽卡片
+        # 走势
         trend_card = CardWidget(container)
         tl = QVBoxLayout(trend_card)
-        tl.setContentsMargins(18, 16, 18, 14)
-        tl.addWidget(SubtitleLabel("账号欧气历史走势", trend_card))
-        self.trend_chart = FluentChartCanvas(min_height=240, parent=trend_card)
+        tl.setContentsMargins(16, 14, 16, 12)
+        tl.addWidget(SubtitleLabel("历史走势", trend_card))
+        self.trend_chart = FluentChartCanvas(min_height=230, parent=trend_card)
         tl.addWidget(self.trend_chart)
         root.addWidget(trend_card)
 
-        # 底部：高光时刻 + 双轨规划建议
+        # 底部：高光 + 建议
         diag_row = QHBoxLayout()
-        diag_row.setSpacing(16)
+        diag_row.setSpacing(14)
 
         hl_card = CardWidget(container)
         self._hl_card = hl_card
         hl_layout = QVBoxLayout(hl_card)
-        hl_layout.setContentsMargins(20, 18, 20, 18)
-        hl_layout.setSpacing(10)
-        hl_title = SubtitleLabel("高光与扎心时刻", hl_card)
+        hl_layout.setContentsMargins(18, 16, 18, 16)
+        hl_layout.setSpacing(8)
+        hl_title = SubtitleLabel("高光时刻", hl_card)
         hl_title.setStyleSheet("color: #F59E0B;")
         hl_layout.addWidget(hl_title)
         self.highlights_box = QVBoxLayout()
-        self.highlights_box.setSpacing(8)
+        self.highlights_box.setSpacing(6)
         hl_layout.addLayout(self.highlights_box)
         hl_layout.addStretch(1)
         diag_row.addWidget(hl_card, stretch=1)
@@ -210,13 +199,13 @@ class LuckReportInterface(ScrollArea):
         adv_card = CardWidget(container)
         self._adv_card = adv_card
         adv_layout = QVBoxLayout(adv_card)
-        adv_layout.setContentsMargins(20, 18, 20, 18)
-        adv_layout.setSpacing(10)
-        adv_title = SubtitleLabel("双轨保底与下池建议", adv_card)
+        adv_layout.setContentsMargins(18, 16, 18, 16)
+        adv_layout.setSpacing(8)
+        adv_title = SubtitleLabel("保底建议", adv_card)
         adv_title.setStyleSheet("color: #38BDF8;")
         adv_layout.addWidget(adv_title)
         self.advice_box = QVBoxLayout()
-        self.advice_box.setSpacing(8)
+        self.advice_box.setSpacing(6)
         adv_layout.addLayout(self.advice_box)
         adv_layout.addStretch(1)
         diag_row.addWidget(adv_card, stretch=1)
@@ -228,6 +217,9 @@ class LuckReportInterface(ScrollArea):
         self.state.theme_changed.connect(lambda _mode: self.refresh())
         self.state.hide_uid_changed.connect(self._sync_hide_uid_switch)
         self.refresh()
+
+    def apply_scale(self, ratio: float) -> None:
+        self._scale = ratio
 
     def _sync_hide_uid_switch(self, hide: bool) -> None:
         if self.hide_uid_switch.isChecked() != hide:
@@ -246,18 +238,20 @@ class LuckReportInterface(ScrollArea):
     def refresh(self) -> None:
         report = self.state.current_report
         accent = GRADE_COLORS.get(report.grade, "#8B5CF6")
+        r = self._scale
 
         self.hero_banner.set_grade_accent(report.grade)
         self.grade_crest.set_grade(report.grade)
         self.title_lbl.setText(report.title)
-        self.beat_badge.setText(f"超越全服 {report.beat_percent:.1f}% 理论玩家")
+        self.beat_badge.setText(f"超越 {report.beat_percent:.1f}%")
         self.conf_badge.setText(report.confidence_level)
 
+        score_px = max(22, round(34 * r))
         self.score_lbl.setText(f"{report.composite_score:.1f} / 100")
-        self.score_lbl.setStyleSheet(f"font-size: 36px; font-weight: 800; color: {accent};")
-        self.score_sub_lbl.setText(
-            f"原始分位 {report.raw_score:.1f}  ·  {report.simulations:,} 次蒙特卡洛模拟"
+        self.score_lbl.setStyleSheet(
+            f"font-size: {score_px}px; font-weight: 800; color: {accent};"
         )
+        self.score_sub_lbl.setText(f"原始 {report.raw_score:.1f} · {report.simulations:,} 次模拟")
         self.summary_lbl.setText(report.summary_comment)
 
         dims = report.dimensions
@@ -268,18 +262,25 @@ class LuckReportInterface(ScrollArea):
         self.dim_four.set_score(dims.four_star_luck)
         self.trend_chart.draw_luck_trend(self.state.list_snapshots())
 
+        body_px = max(10, round(14 * r))
         self._clear_vbox(self.highlights_box)
         for text in report.highlights:
-            lbl = BodyLabel(f"◆  {text}", self._hl_card)
+            lbl = BodyLabel(f"· {text}", self._hl_card)
             lbl.setTextFormat(Qt.TextFormat.PlainText)
             lbl.setWordWrap(True)
+            f = lbl.font()
+            f.setPixelSize(body_px)
+            lbl.setFont(f)
             self.highlights_box.addWidget(lbl)
 
         self._clear_vbox(self.advice_box)
         for text in report.pity_advice:
-            lbl = BodyLabel(f"◆  {text}", self._adv_card)
+            lbl = BodyLabel(f"· {text}", self._adv_card)
             lbl.setTextFormat(Qt.TextFormat.PlainText)
             lbl.setWordWrap(True)
+            f = lbl.font()
+            f.setPixelSize(body_px)
+            lbl.setFont(f)
             self.advice_box.addWidget(lbl)
 
     def _on_preview_png(self) -> None:
@@ -301,7 +302,7 @@ class LuckReportInterface(ScrollArea):
         safe_uid = sanitize_filename_token(acc.uid)
         default_file = self.state.paths.exports_dir / f"stella_luck_{safe_uid}_{stamp}.png"
         out_path, _ = QFileDialog.getSaveFileName(
-            self, "导出高清 PNG 欧非战报长图", str(default_file), "PNG 图片 (*.png)"
+            self, "导出战报 PNG", str(default_file), "PNG 图片 (*.png)"
         )
         if not out_path:
             return
@@ -316,26 +317,21 @@ class LuckReportInterface(ScrollArea):
                     hide_uid=hide_uid,
                 )
             self._last_exported_png = saved
-            privacy_hint = (
-                "（已隐藏 UID）"
-                if hide_uid
-                else "（含 UID，公开分享可开启右上角隐藏开关）"
-            )
             InfoBar.success(
-                title="战报长图导出成功",
-                content=html_escape(f"已生成高清战报：{saved.name}{privacy_hint}"),
+                title="战报已导出",
+                content=html_escape(saved.name),
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=4500,
+                duration=3500,
                 parent=self.window(),
             )
         except Exception as exc:
             InfoBar.error(
-                title="战报长图导出失败",
+                title="导出失败",
                 content=html_escape(str(exc)),
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=4500,
+                duration=4000,
                 parent=self.window(),
             )
 

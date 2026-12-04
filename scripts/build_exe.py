@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import shutil
 import zipfile
 from pathlib import Path
@@ -112,6 +113,10 @@ def main() -> int:
         "--hidden-import",
         "win32file",
         "--hidden-import",
+        "win32gui",
+        "--hidden-import",
+        "win32ui",
+        "--hidden-import",
         "ntsecuritycon",
         "--hidden-import",
         "pywintypes",
@@ -122,6 +127,17 @@ def main() -> int:
         "--specpath",
         str(BUILD_DIR),
     ]
+    if importlib.util.find_spec("rapidocr_onnxruntime") is not None:
+        pyi_args.extend(
+            [
+                "--collect-submodules",
+                "rapidocr_onnxruntime",
+                "--collect-data",
+                "rapidocr_onnxruntime",
+                "--hidden-import",
+                "onnxruntime",
+            ]
+        )
     if args.onefile:
         pyi_args.append("--onefile")
 

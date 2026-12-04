@@ -28,7 +28,7 @@ from stella_gacha.models.schema import (
     Region,
     compute_record_hash,
 )
-from stella_gacha.paths import restrict_path_to_current_user
+from stella_gacha.paths import is_unc_or_device_path, restrict_path_to_current_user
 
 CURRENT_SCHEMA_VERSION = 1
 
@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS gacha_records (
     pulled_at     TEXT NOT NULL,
     seq_in_batch  INTEGER NOT NULL DEFAULT 0,
     record_hash   TEXT NOT NULL UNIQUE,
-    source        TEXT NOT NULL DEFAULT 'http_cache',
+    source        TEXT NOT NULL DEFAULT 'ocr',
     raw_payload   TEXT,
     created_at    TEXT NOT NULL
 );
@@ -106,6 +106,11 @@ def _row_to_account(row: sqlite3.Row) -> Account:
 def _row_to_record(row: sqlite3.Row) -> GachaRecord:
     raw_rate_up = row["is_rate_up"]
     is_rate_up = None if raw_rate_up is None else bool(raw_rate_up)
+    raw_source = str(row["source"])
+    try:
+        source = RecordSource(raw_source)
+    except ValueError:
+        source = RecordSource.IMPORT
     return GachaRecord(
         id=int(row["id"]),
         account_id=int(row["account_id"]),
@@ -119,7 +124,7 @@ def _row_to_record(row: sqlite3.Row) -> GachaRecord:
         pulled_at=str(row["pulled_at"]),
         seq_in_batch=int(row["seq_in_batch"]),
         record_hash=str(row["record_hash"]),
-        source=RecordSource(str(row["source"])),
+        source=source,
         raw_payload=None if row["raw_payload"] is None else str(row["raw_payload"]),
         created_at=str(row["created_at"]),
     )
@@ -530,6 +535,111 @@ class Database:
             cursor = self._conn.execute("DELETE FROM gacha_records WHERE id = ?", (record_id,))
         return cursor.rowcount > 0
 
+    def list_records_by_time_range(
+        self,
+        account_id: int,
+        pool_type: PoolType,
+        *,
+        start_at: str,
+        end_at: str,
+        source: RecordSource | None = None,
+    ) -> list[GachaRecord]:
+        """按时间闭区间检索指定账号与卡池的抽卡记录（正序，用于分钟级 OCR 归并去重）。"""
+        clauses = [
+            "account_id = ?",
+            "pool_type = ?",
+            "pulled_at >= ?",
+            "pulled_at <= ?",
+        ]
+        params: list[Any] = [account_id, pool_type.value, start_at, end_at]
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source.value)
+        sql = (
+            f"SELECT * FROM gacha_records WHERE {' AND '.join(clauses)} "
+            "ORDER BY pulled_at ASC, seq_in_batch ASC, id ASC"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [_row_to_record(row) for row in rows]
+
+    def replace_ocr_records_atomic(
+        self,
+        *,
+        account_id: int,
+        pool_type: PoolType,
+        delete_minutes: Sequence[str] = (),
+        delete_range: tuple[str, str] | None = None,
+        new_records: Sequence[GachaRecordCreate] = (),
+    ) -> InsertBatchResult:
+        """在单个 SQLite 事务中原子替换指定分钟/区间的旧 OCR 记录并写入归并后的标准序列。"""
+        now = _now_str()
+        inserted = 0
+        with self._lock, self._conn:
+            if delete_range is not None:
+                self._conn.execute(
+                    """
+                    DELETE FROM gacha_records
+                    WHERE account_id = ? AND pool_type = ? AND source = ?
+                      AND pulled_at >= ? AND pulled_at <= ?
+                    """,
+                    (
+                        account_id,
+                        pool_type.value,
+                        RecordSource.OCR.value,
+                        delete_range[0],
+                        delete_range[1],
+                    ),
+                )
+            for minute_ts in delete_minutes:
+                self._conn.execute(
+                    """
+                    DELETE FROM gacha_records
+                    WHERE account_id = ? AND pool_type = ? AND source = ?
+                      AND pulled_at = ?
+                    """,
+                    (account_id, pool_type.value, RecordSource.OCR.value, minute_ts),
+                )
+            for rec in new_records:
+                assert rec.record_hash is not None
+                rate_up_val = None if rec.is_rate_up is None else int(rec.is_rate_up)
+                cursor = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO gacha_records (
+                        account_id, remote_id, pool_type, banner_id,
+                        item_name, item_type, rarity, is_rate_up,
+                        pulled_at, seq_in_batch, record_hash, source,
+                        raw_payload, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec.account_id,
+                        rec.remote_id,
+                        rec.pool_type.value,
+                        rec.banner_id,
+                        rec.item_name,
+                        rec.item_type.value,
+                        rec.rarity,
+                        rate_up_val,
+                        rec.pulled_at,
+                        rec.seq_in_batch,
+                        rec.record_hash,
+                        rec.source.value,
+                        rec.raw_payload,
+                        now,
+                    ),
+                )
+                if cursor.rowcount > 0:
+                    inserted += 1
+
+        total = len(new_records)
+        return InsertBatchResult(
+            total=total,
+            inserted=inserted,
+            skipped_duplicates=total - inserted,
+        )
+
     # -------------------------------------------------------------------------
     # 欧非快照 CRUD
     # -------------------------------------------------------------------------
@@ -634,11 +744,18 @@ class Database:
             return {str(row["key"]): json.loads(str(row["value_json"])) for row in rows}
 
     def backup_to(self, destination: Path | str) -> Path:
-        """使用 SQLite 官方在线备份 API 将数据库安全备份至指定文件。"""
+        """使用 SQLite 官方在线备份 API 将数据库安全备份至指定本地文件（拦截 UNC 与符号链接）。"""
+        if is_unc_or_device_path(destination):
+            raise ValueError("安全拦截：数据库备份目标禁止使用 UNC 网络路径或设备路径。")
         dest_path = Path(destination)
+        if dest_path.is_symlink():
+            raise ValueError("安全拦截：数据库备份目标不能是符号链接。")
         if str(self.db_path) != ":memory:" and dest_path.resolve() == self.db_path.resolve():
             raise ValueError("备份目标文件不能与当前正在使用的数据库文件相同。")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        if not dest_path.exists():
+            dest_path.touch()
+        restrict_path_to_current_user(dest_path)
         with self._lock, closing(sqlite3.connect(str(dest_path))) as dest_conn:
             self._conn.backup(dest_conn)
         restrict_path_to_current_user(dest_path)

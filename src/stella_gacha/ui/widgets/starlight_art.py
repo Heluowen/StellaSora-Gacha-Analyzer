@@ -31,7 +31,6 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    CardWidget,
     MessageBoxBase,
     StrongBodyLabel,
     SubtitleLabel,
@@ -121,8 +120,15 @@ class StarlightCrestWidget(QWidget):
 
     def __init__(self, *, size: int = 108, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._base_size = size
         self._grade = "-"
+        self.setProperty("_stella_skip_auto_scale", True)
         self.setFixedSize(size, size)
+
+    def apply_scale(self, ratio: float) -> None:
+        scaled = max(56, round(self._base_size * ratio))
+        self.setFixedSize(scaled, scaled)
+        self.update()
 
     def set_grade(self, grade: str) -> None:
         self._grade = grade
@@ -314,7 +320,13 @@ class GlowPityBar(QWidget):
         self._ticks = ticks
         self._value = 0
         self._maximum = 160
-        self.setFixedHeight(16)
+        self._base_height = 16
+        self.setProperty("_stella_skip_auto_scale", True)
+        self.setFixedHeight(self._base_height)
+
+    def apply_scale(self, ratio: float) -> None:
+        self.setFixedHeight(max(10, round(self._base_height * ratio)))
+        self.update()
 
     def set_range_and_value(self, value: int, maximum: int) -> None:
         self._maximum = max(1, maximum)
@@ -326,7 +338,7 @@ class GlowPityBar(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         w, h = float(self.width()), float(self.height())
-        track_h = 12.0
+        track_h = max(8.0, h * 0.75)
         y0 = (h - track_h) / 2.0
         r = track_h / 2.0
         dark = isDarkTheme()
@@ -412,57 +424,8 @@ class DimensionScoreRow(QWidget):
         self.tier_lbl.setStyleSheet(f"color: {col}; font-weight: 600;")
 
 
-class StepGuideBanner(CardWidget):
-    """采集中心顶部三步可视化流程指引条。"""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(20, 14, 20, 14)
-        row.setSpacing(14)
-
-        steps = [
-            ("01", "打开游戏招募记录", "在《星塔旅人》中打开一次招募历史页面以刷新缓存", "#8B5CF6"),
-            ("02", "自动读取脱敏链接", "只读副本提取最新链接，authkey 全程仅存内存", "#38BDF8"),
-            ("03", "增量去重入库分析", "命中历史锚点提前早停，实时生成欧非报告与战报", "#F59E0B"),
-        ]
-        for idx, (num, title, desc, color) in enumerate(steps):
-            step_box = QHBoxLayout()
-            step_box.setSpacing(10)
-
-            num_lbl = QLabel(num, self)
-            num_lbl.setFixedSize(34, 34)
-            num_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            num_lbl.setStyleSheet(
-                f"""
-                QLabel {{
-                    background-color: {color};
-                    color: #FFFFFF;
-                    border-radius: 17px;
-                    font-weight: 800;
-                    font-size: 13px;
-                }}
-                """
-            )
-            step_box.addWidget(num_lbl)
-
-            text_col = QVBoxLayout()
-            text_col.setSpacing(2)
-            text_col.addWidget(StrongBodyLabel(title, self))
-            desc_lbl = CaptionLabel(desc, self)
-            desc_lbl.setWordWrap(True)
-            text_col.addWidget(desc_lbl)
-            step_box.addLayout(text_col, stretch=1)
-            row.addLayout(step_box, stretch=1)
-
-            if idx < len(steps) - 1:
-                arrow = BodyLabel("›", self)
-                arrow.setStyleSheet("font-size: 22px; color: #64748B; font-weight: 700;")
-                row.addWidget(arrow)
-
-
 class ShareCardPreviewDialog(MessageBoxBase):
-    """内置高清 PNG 战报长图实时预览弹窗（满意可直接保存）。"""
+    """内置高清 PNG 战报长图预览弹窗。"""
 
     def __init__(
         self,
@@ -473,15 +436,10 @@ class ShareCardPreviewDialog(MessageBoxBase):
         hide_uid: bool = False,
     ) -> None:
         super().__init__(parent)
-        self.title_lbl = SubtitleLabel("星辉高清战报长图预览", self)
+        self.title_lbl = SubtitleLabel("战报预览", self)
         self.viewLayout.addWidget(self.title_lbl)
         privacy_tip = CaptionLabel(
-            "隐私提示：当前已隐藏 UID，可安心公开分享。"
-            if hide_uid
-            else (
-                "隐私提示：战报右上角包含您的账号 UID 与昵称，"
-                "公开分享前可在报告页开启「隐藏 UID」。"
-            ),
+            "已隐藏 UID" if hide_uid else "含 UID（可在报告页切换隐藏）",
             self,
         )
         self.viewLayout.addWidget(privacy_tip)
@@ -489,7 +447,6 @@ class ShareCardPreviewDialog(MessageBoxBase):
         pil_img = ShareCardRenderer().render(
             report, account=account, hide_uid=hide_uid
         ).convert("RGBA")
-        # 持有渲染结果供“导出保存 PNG”直接复用，避免二次渲染并防止 Qt 底层缓冲回收
         self.rendered_image = pil_img
         self._qimage = ImageQt(pil_img)
         pixmap = QPixmap.fromImage(self._qimage)
@@ -508,6 +465,6 @@ class ShareCardPreviewDialog(MessageBoxBase):
         scroll.setWidget(img_lbl)
         self.viewLayout.addWidget(scroll)
 
-        self.yesButton.setText("导出保存 PNG")
-        self.cancelButton.setText("关闭预览")
+        self.yesButton.setText("导出 PNG")
+        self.cancelButton.setText("关闭")
         self.widget.setMinimumWidth(640)

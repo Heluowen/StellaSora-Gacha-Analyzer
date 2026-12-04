@@ -4,17 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stella-sora-gacha-analyzer"
-version = "0.1.0"
-description = "《星塔旅人》本地抽卡记录采集、多卡池统计与欧非智能评估开源桌面工具"
+version = "1.0.0"
+description = "《星塔旅人》离线视觉 OCR 抽卡采集、多卡池双轨保底统计与欧非智能评估桌面工具"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11,<3.14"
 authors = [
     { name = "StellaSora Gacha Analyzer Contributors" },
 ]
-keywords = ["stella-sora", "星塔旅人", "gacha", "抽卡分析", "pyside6", "sqlite"]
+keywords = ["stella-sora", "星塔旅人", "gacha", "ocr", "抽卡分析", "pyside6", "sqlite"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: End Users/Desktop",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
@@ -25,7 +25,6 @@ classifiers = [
 dependencies = [
     "pydantic>=2.6,<3.0",
     "numpy>=1.26,<3.0",
-    "httpx>=0.27,<1.0",
     "Pillow>=13.0,<14.0",
     "pywin32>=306; sys_platform == 'win32'",
 ]
@@ -35,6 +34,9 @@ ui = [
     "PySide6>=6.7,<6.10",
     "PySide6-Fluent-Widgets>=1.6,<2.0",
     "matplotlib>=3.8,<4.0",
+]
+ocr = [
+    "rapidocr-onnxruntime>=1.4.0,<2.0; python_version < '3.13'",
 ]
 dev = [
     "pytest>=8.0",
@@ -87,8 +89,12 @@ module = [
     "ntsecuritycon",
     "win32api",
     "win32file",
+    "win32gui",
     "win32security",
+    "win32ui",
     "pywintypes",
+    "rapidocr_onnxruntime",
+    "rapidocr_onnxruntime.*",
 ]
 ignore_missing_imports = true
 

@@ -90,7 +90,7 @@ def test_enrichment_and_double_dedup_persistence(tmp_path: Path) -> None:
         items=items,
         account_id=1,
         config=config,
-        source=RecordSource.HTTP_CACHE,
+        source=RecordSource.OCR,
     )
     assert len(prepared) == 2
     assert pre_skipped == 2
@@ -111,8 +111,8 @@ def test_enrichment_and_double_dedup_persistence(tmp_path: Path) -> None:
         uid="8800123",
         nickname="星塔测试号",
         region=Region.CN,
-        source=RecordSource.HTTP_CACHE,
-        masked_source_hint="https://api.example/gacha?authkey=****abcd",
+        source=RecordSource.OCR,
+        masked_source_hint="离线画面 OCR",
         items=items,
     )
 

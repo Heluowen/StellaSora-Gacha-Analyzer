@@ -1,4 +1,4 @@
-"""历史明细与校对页面：多条件检索、手动补录单条、修正 UP 标记与删除异常记录。"""
+"""历史记录页面：多条件筛选、手工补录、UP 校对与异常记录删除。"""
 
 from __future__ import annotations
 
@@ -49,9 +49,8 @@ from stella_gacha.ui.state import AppState
 HISTORY_PAGE_SIZE = 200
 
 SOURCE_LABELS: dict[RecordSource, str] = {
-    RecordSource.HTTP_CACHE: "缓存接口",
-    RecordSource.HTTP_MANUAL_URL: "手动链接",
-    RecordSource.IMPORT: "文件导入",
+    RecordSource.OCR: "画面识别",
+    RecordSource.IMPORT: "档案导入",
     RecordSource.MANUAL: "手工补录",
 }
 
@@ -68,18 +67,18 @@ class ManualRecordDialog(MessageBoxBase):
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.state = state
-        self.title_lbl = SubtitleLabel("手工补录抽卡记录", self)
+        self.title_lbl = SubtitleLabel("补录记录", self)
         self.viewLayout.addWidget(self.title_lbl)
 
         self.pool_combo = ComboBox(self)
         for pt in PoolType:
             self.pool_combo.addItem(state.config.rules.pools[pt].display_name, userData=pt)
-        self.viewLayout.addWidget(BodyLabel("所属卡池", self))
+        self.viewLayout.addWidget(BodyLabel("卡池", self))
         self.viewLayout.addWidget(self.pool_combo)
 
         self.name_edit = LineEdit(self)
-        self.name_edit.setPlaceholderText("输入旅人或秘纹名称，例如：希娅 / 波光漫游")
-        self.viewLayout.addWidget(BodyLabel("物品名称", self))
+        self.name_edit.setPlaceholderText("旅人或秘纹名称")
+        self.viewLayout.addWidget(BodyLabel("名称", self))
         self.viewLayout.addWidget(self.name_edit)
 
         row = QHBoxLayout()
@@ -87,7 +86,7 @@ class ManualRecordDialog(MessageBoxBase):
         for star in (5, 4, 3):
             self.rarity_combo.addItem(f"{star}★", userData=star)
         self.type_combo = ComboBox(self)
-        self.type_combo.addItem("自动识别", userData=ItemType.UNKNOWN)
+        self.type_combo.addItem("自动", userData=ItemType.UNKNOWN)
         self.type_combo.addItem("旅人", userData=ItemType.TREKKER)
         self.type_combo.addItem("秘纹", userData=ItemType.DISC)
         row.addWidget(self.rarity_combo)
@@ -96,16 +95,16 @@ class ManualRecordDialog(MessageBoxBase):
 
         self.time_edit = LineEdit(self)
         self.time_edit.setText(datetime.now().strftime(TIMESTAMP_FORMAT))
-        self.viewLayout.addWidget(BodyLabel("抽卡时间（YYYY-MM-DD HH:MM:SS）", self))
+        self.viewLayout.addWidget(BodyLabel("时间", self))
         self.viewLayout.addWidget(self.time_edit)
 
-        self.yesButton.setText("确认入库")
+        self.yesButton.setText("确定")
         self.cancelButton.setText("取消")
-        self.widget.setMinimumWidth(400)
+        self.widget.setMinimumWidth(380)
 
 
 class HistoryInterface(QWidget):
-    """抽卡历史明细检索与人工纠错页面。"""
+    """抽卡历史检索与校对页。"""
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -120,25 +119,24 @@ class HistoryInterface(QWidget):
         self.setObjectName("history_interface")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(32, 24, 32, 24)
-        root.setSpacing(14)
+        root.setContentsMargins(28, 22, 28, 22)
+        root.setSpacing(12)
 
         head = QHBoxLayout()
-        head.addWidget(TitleLabel("历史明细与校对", self))
+        head.addWidget(TitleLabel("历史记录", self))
         head.addStretch(1)
-        self.count_lbl = CaptionLabel("共 0 条记录", self)
+        self.count_lbl = CaptionLabel("0 条", self)
         head.addWidget(self.count_lbl)
 
-        self.add_btn = PrimaryPushButton(FluentIcon.ADD, "手工补录", self)
+        self.add_btn = PrimaryPushButton(FluentIcon.ADD, "补录", self)
         self.add_btn.clicked.connect(self._on_add_manual)
         head.addWidget(self.add_btn)
         root.addLayout(head)
 
-        # 筛选条
         filter_card = CardWidget(self)
         f_row = QHBoxLayout(filter_card)
-        f_row.setContentsMargins(16, 12, 16, 12)
-        f_row.setSpacing(12)
+        f_row.setContentsMargins(14, 10, 14, 10)
+        f_row.setSpacing(10)
 
         self.pool_filter = ComboBox(filter_card)
         self.pool_filter.addItem("全部卡池", userData=None)
@@ -151,31 +149,30 @@ class HistoryInterface(QWidget):
 
         self.rarity_filter = ComboBox(filter_card)
         self.rarity_filter.addItem("全部星级", userData=None)
-        self.rarity_filter.addItem("仅 5★ 五星", userData=5)
-        self.rarity_filter.addItem("仅 4★ 四星", userData=4)
-        self.rarity_filter.addItem("仅 3★ 三星", userData=3)
+        self.rarity_filter.addItem("5★", userData=5)
+        self.rarity_filter.addItem("4★", userData=4)
+        self.rarity_filter.addItem("3★", userData=3)
         self.rarity_filter.currentIndexChanged.connect(self._on_filter_changed)
         f_row.addWidget(self.rarity_filter)
 
         self.search_edit = SearchLineEdit(filter_card)
-        self.search_edit.setPlaceholderText("按旅人或秘纹名称搜索…")
+        self.search_edit.setPlaceholderText("搜索名称…")
         self.search_edit.textChanged.connect(lambda _text: self._search_timer.start())
         f_row.addWidget(self.search_edit, stretch=1)
 
-        self.toggle_up_btn = PushButton(FluentIcon.TAG, "切换选中 UP/歪", filter_card)
+        self.toggle_up_btn = PushButton(FluentIcon.TAG, "切换 UP", filter_card)
         self.toggle_up_btn.clicked.connect(self._on_toggle_selected_rate_up)
         f_row.addWidget(self.toggle_up_btn)
 
-        self.delete_btn = PushButton(FluentIcon.DELETE, "删除选中", filter_card)
+        self.delete_btn = PushButton(FluentIcon.DELETE, "删除", filter_card)
         self.delete_btn.clicked.connect(self._on_delete_selected)
         f_row.addWidget(self.delete_btn)
         root.addWidget(filter_card)
 
-        # 数据表格
         self.table = TableWidget(self)
         self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels(
-            ["抽卡时间", "卡池", "物品名称", "类别", "星级", "UP状态", "来源"]
+            ["时间", "卡池", "名称", "类型", "星级", "UP", "来源"]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -189,12 +186,11 @@ class HistoryInterface(QWidget):
             header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         root.addWidget(self.table, stretch=1)
 
-        # 分页控制条（防止万级/十万级记录渲染卡死主线程）
         pager_row = QHBoxLayout()
         pager_row.setSpacing(10)
         self.prev_page_btn = PushButton("上一页", self)
         self.prev_page_btn.clicked.connect(self._on_prev_page)
-        self.page_info_lbl = CaptionLabel("第 1 / 1 页", self)
+        self.page_info_lbl = CaptionLabel("1 / 1", self)
         self.next_page_btn = PushButton("下一页", self)
         self.next_page_btn.clicked.connect(self._on_next_page)
         pager_row.addStretch(1)
@@ -243,15 +239,15 @@ class HistoryInterface(QWidget):
         )
         records = self.state.db.list_records(page_filter, ascending=False)
         self._displayed = records
-        self.count_lbl.setText(f"筛选结果：共 {total:,} 条记录（每页 {HISTORY_PAGE_SIZE} 条）")
-        self.page_info_lbl.setText(f"第 {self._current_page} / {self._total_pages} 页")
+        self.count_lbl.setText(f"{total:,} 条")
+        self.page_info_lbl.setText(f"{self._current_page} / {self._total_pages}")
         self.prev_page_btn.setEnabled(self._current_page > 1)
         self.next_page_btn.setEnabled(self._current_page < self._total_pages)
 
         self.table.setRowCount(len(records))
         for row_idx, rec in enumerate(records):
             pool_name = self.state.config.rules.pools[rec.pool_type].display_name
-            up_text = "-" if rec.is_rate_up is None else ("当期 UP" if rec.is_rate_up else "歪池")
+            up_text = "-" if rec.is_rate_up is None else ("UP" if rec.is_rate_up else "歪")
             vals = [
                 rec.pulled_at,
                 pool_name,
@@ -328,20 +324,20 @@ class HistoryInterface(QWidget):
             if res.inserted == 0:
                 InfoBar.warning(
                     title="记录已存在",
-                    content="该条抽卡记录与本地历史完全重复，已自动跳过。",
+                    content="",
                     isClosable=True,
                     position=InfoBarPosition.TOP_RIGHT,
-                    duration=3000,
+                    duration=2500,
                     parent=self.window(),
                 )
                 return
             self.state.refresh_data(record_snapshot=True)
             InfoBar.success(
                 title="补录成功",
-                content=html_escape(f"已添加 {rarity}★ {item_name}"),
+                content=html_escape(f"{rarity}★ {item_name}"),
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=3000,
+                duration=2500,
                 parent=self.window(),
             )
         except Exception as exc:
@@ -350,7 +346,7 @@ class HistoryInterface(QWidget):
                 content=html_escape(str(exc)),
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=4000,
+                duration=3500,
                 parent=self.window(),
             )
 
@@ -359,21 +355,21 @@ class HistoryInterface(QWidget):
         if rec is None:
             InfoBar.warning(
                 title="请先选择记录",
-                content="请在表格中单击选中要修正的抽卡记录。",
+                content="",
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=2500,
+                duration=2200,
                 parent=self.window(),
             )
             return
         pool_rule = self.state.config.rules.pools[rec.pool_type]
         if pool_rule.rate_up_share_5star is None or rec.rarity < 4:
             InfoBar.warning(
-                title="无法切换 UP 状态",
-                content="仅限定卡池中的 4★ / 5★ 记录支持标记当期 UP 或歪池。",
+                title="无法切换 UP",
+                content="仅限定池 4★/5★ 支持",
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=3000,
+                duration=2500,
                 parent=self.window(),
             )
             return
@@ -382,22 +378,20 @@ class HistoryInterface(QWidget):
             self.state.db.update_record(rec.id, is_rate_up=next_state, update_is_rate_up=True)
             self.state.refresh_data()
             InfoBar.success(
-                title="UP 状态已更新",
-                content=html_escape(
-                    f"「{rec.item_name}」已标记为 {'当期 UP' if next_state else '歪池'}"
-                ),
+                title="已更新 UP 状态",
+                content=html_escape(f"{rec.item_name} → {'UP' if next_state else '歪'}"),
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=2500,
+                duration=2200,
                 parent=self.window(),
             )
         except Exception as exc:
             InfoBar.error(
-                title="更新 UP 状态失败",
+                title="更新失败",
                 content=html_escape(str(exc)),
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=4000,
+                duration=3500,
                 parent=self.window(),
             )
 
@@ -406,11 +400,8 @@ class HistoryInterface(QWidget):
         if rec is None:
             return
         confirm = MessageBox(
-            "确认删除记录",
-            html_escape(
-                f"确定要删除 {rec.pulled_at} 的 {rec.rarity}★「{rec.item_name}」吗？"
-                "此操作不可撤销。"
-            ),
+            "删除记录",
+            html_escape(f"删除 {rec.pulled_at} 的 {rec.rarity}★「{rec.item_name}」？"),
             self.window(),
         )
         if confirm.exec():
@@ -418,9 +409,9 @@ class HistoryInterface(QWidget):
             self.state.refresh_data()
             InfoBar.success(
                 title="已删除",
-                content=html_escape(f"记录「{rec.item_name}」已移除。"),
+                content="",
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
-                duration=2500,
+                duration=2200,
                 parent=self.window(),
             )

@@ -1,4 +1,4 @@
-"""卡池深度分析页面：五大卡池 Pivot 标签切换、主题同步图表与完整出金轨迹条。"""
+"""卡池深度分析页面：五大卡池 Pivot 标签切换、图表与出金序列。"""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ POOL_ORDER: list[PoolType] = [
 
 
 class AnalyticsInterface(ScrollArea):
-    """分卡池深度统计与可视化图表页。"""
+    """分卡池统计与可视化图表页。"""
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -47,12 +47,11 @@ class AnalyticsInterface(ScrollArea):
         self.setWidget(container)
 
         root = QVBoxLayout(container)
-        root.setContentsMargins(32, 24, 32, 28)
-        root.setSpacing(18)
+        root.setContentsMargins(28, 22, 28, 24)
+        root.setSpacing(16)
 
-        root.addWidget(TitleLabel("卡池深度分析", container))
+        root.addWidget(TitleLabel("卡池分析", container))
 
-        # 顶部 Pivot 卡池切换
         self.pivot = Pivot(container)
         for pt in POOL_ORDER:
             name = self.state.config.rules.pools[pt].display_name
@@ -64,68 +63,55 @@ class AnalyticsInterface(ScrollArea):
         self.pivot.setCurrentItem(PoolType.LIMITED_TREKKER.value)
         root.addWidget(self.pivot)
 
-        # 卡池四联核心指标
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(14)
         self.card_pulls = KpiMetricCard(
-            "卡池总抽数", "#8B5CF6", container, icon=FluentIcon.PIE_SINGLE, accent_end_hex="#6366F1"
+            "总抽数", "#8B5CF6", container, icon=FluentIcon.PIE_SINGLE, accent_end_hex="#6366F1"
         )
         self.card_gold = KpiMetricCard(
-            "五星数 / 平均抽数",
+            "五星 / 均抽",
             "#F59E0B",
             container,
             icon=FluentIcon.BRIGHTNESS,
             accent_end_hex="#FDE047",
         )
         self.card_pity = KpiMetricCard(
-            "当前硬保底进度",
-            "#38BDF8",
-            container,
-            icon=FluentIcon.HISTORY,
-            accent_end_hex="#818CF8",
+            "硬保底", "#38BDF8", container, icon=FluentIcon.HISTORY, accent_end_hex="#818CF8"
         )
         self.card_win = KpiMetricCard(
-            "UP 命中率 / 井进度",
-            "#10B981",
-            container,
-            icon=FluentIcon.CERTIFICATE,
-            accent_end_hex="#34D399",
+            "UP / 井", "#10B981", container, icon=FluentIcon.CERTIFICATE, accent_end_hex="#34D399"
         )
         for card in (self.card_pulls, self.card_gold, self.card_pity, self.card_win):
             kpi_row.addWidget(card, stretch=1)
         root.addLayout(kpi_row)
 
-        # 双栏嵌入式图表区
         chart_row = QHBoxLayout()
-        chart_row.setSpacing(16)
+        chart_row.setSpacing(14)
 
         donut_card = CardWidget(container)
         d_layout = QVBoxLayout(donut_card)
-        d_layout.setContentsMargins(16, 14, 16, 14)
-        self.donut_chart = FluentChartCanvas(min_height=270, parent=donut_card)
+        d_layout.setContentsMargins(14, 12, 14, 12)
+        self.donut_chart = FluentChartCanvas(min_height=260, parent=donut_card)
         d_layout.addWidget(self.donut_chart)
         chart_row.addWidget(donut_card, stretch=4)
 
         bar_card = CardWidget(container)
         b_layout = QVBoxLayout(bar_card)
-        b_layout.setContentsMargins(16, 14, 16, 14)
-        self.bar_chart = FluentChartCanvas(min_height=270, parent=bar_card)
+        b_layout.setContentsMargins(14, 12, 14, 12)
+        self.bar_chart = FluentChartCanvas(min_height=260, parent=bar_card)
         b_layout.addWidget(self.bar_chart)
         chart_row.addWidget(bar_card, stretch=6)
         root.addLayout(chart_row)
 
-        # 完整出金间隔序列条
         seq_card = CardWidget(container)
         s_layout = QVBoxLayout(seq_card)
-        s_layout.setContentsMargins(20, 18, 20, 18)
+        s_layout.setContentsMargins(18, 16, 18, 16)
         s_layout.setSpacing(10)
 
         seq_head = QHBoxLayout()
-        seq_head.addWidget(SubtitleLabel("本池全部五星出金序列", seq_card))
+        seq_head.addWidget(SubtitleLabel("五星序列", seq_card))
         seq_head.addStretch(1)
-        seq_head.addWidget(
-            CaptionLabel("绿 ≤30 欧 · 蓝 31~60 稳 · 琥珀 61~100 偏非 · 红 >100 警示", seq_card)
-        )
+        seq_head.addWidget(CaptionLabel("≤30 欧 · ≤60 稳 · ≤100 非 · >100 警", seq_card))
         s_layout.addLayout(seq_head)
 
         self.timeline = FiveStarTimelineWidget(seq_card)
@@ -149,21 +135,21 @@ class AnalyticsInterface(ScrollArea):
 
         self.card_pulls.set_metric(
             f"{ps.total_pulls:,} 抽",
-            f"约 {ps.estimated_currency:,} {stats.currency_name}",
+            f"{ps.estimated_currency:,} {stats.currency_name}",
         )
         avg_str = (
-            f"{ps.average_pulls_per_5star:.1f} 抽"
+            f"{ps.average_pulls_per_5star:.1f}"
             if ps.average_pulls_per_5star is not None
             else "--"
         )
         self.card_gold.set_metric(
-            f"{ps.five_star_count} 金 / {avg_str}",
-            f"五星出率 {ps.five_star_rate * 100:.2f}% · 理论期望 {exp_t:.1f} 抽",
+            f"{ps.five_star_count} / {avg_str}",
+            f"{ps.five_star_rate * 100:.2f}% · 期望 {exp_t:.1f}",
             value_color="#F59E0B",
         )
         self.card_pity.set_metric(
             f"{ps.current_hard_pity} / {ps.hard_pity_limit}",
-            f"距硬保底还差 {ps.remaining_to_hard_pity} 抽 · 吃满保底 {ps.hard_pity_hit_count} 次",
+            f"差 {ps.remaining_to_hard_pity} 抽 · 满底 {ps.hard_pity_hit_count}",
         )
 
         if rule.rate_up_share_5star is not None:
@@ -173,15 +159,15 @@ class AnalyticsInterface(ScrollArea):
                 else "--"
             )
             spark_txt = (
-                f"当期井 {ps.active_spark.pulls_in_banner}/{ps.active_spark.spark_threshold}"
+                f"井 {ps.active_spark.pulls_in_banner}/{ps.active_spark.spark_threshold}"
                 if ps.active_spark is not None
                 else f"UP {ps.rate_up_5star_count} / 歪 {ps.off_banner_5star_count}"
             )
             self.card_win.set_metric(win_txt, spark_txt, value_color="#10B981")
         else:
             self.card_win.set_metric(
-                f"4★ {ps.four_star_count} 个",
-                f"四星出率 {ps.four_star_rate * 100:.2f}%（本池无 UP 机制）",
+                f"4★ {ps.four_star_count}",
+                f"四星 {ps.four_star_rate * 100:.2f}%",
             )
 
         self.donut_chart.draw_rarity_donut(

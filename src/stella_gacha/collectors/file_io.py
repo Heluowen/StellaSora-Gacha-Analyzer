@@ -23,20 +23,25 @@ from stella_gacha.models.schema import (
     SsgfInfo,
     SsgfRecordItem,
 )
-from stella_gacha.paths import restrict_path_to_current_user
+from stella_gacha.paths import is_unc_or_device_path, restrict_path_to_current_user
 
-_FORMULA_PREFIXES = ("=", "+", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "@", "\t", "\r", "\n")
 
 
 def _neutralize_csv_cell(value: str) -> str:
-    """中和潜在 Excel 公式/DDE 注入前缀（=、+、-、@、Tab、CR）。"""
+    """中和潜在 Excel/Calc 公式与 DDE 注入（含前导空格、制表符、回车换行与非纯数字减号）。"""
     if not value:
         return value
     if value.startswith(_FORMULA_PREFIXES):
         return f"'{value}"
-    if value.startswith("-"):
-        # 允许纯负数如 -1，拦截 -cmd|... 或 -1+2 等公式形态
-        tail = value[1:]
+    stripped = value.lstrip(" \t\r\n")
+    if not stripped:
+        return value
+    if stripped.startswith(("=", "+", "@")):
+        return f"'{value}"
+    if stripped.startswith("-"):
+        # 允许纯负数如 -1 或 -3.5，拦截 -cmd|... / " -1+2" 等公式形态
+        tail = stripped[1:]
         if not (tail.isdigit() or (tail.count(".") == 1 and tail.replace(".", "").isdigit())):
             return f"'{value}"
     return value
@@ -67,7 +72,11 @@ def export_ssgf_json(
     exported_at: str | None = None,
 ) -> Path:
     """将指定账号的全部本地记录导出为开放标准 SSGF v1 JSON 文件。"""
+    if is_unc_or_device_path(output_path):
+        raise CollectorError("安全拦截：导出路径禁止使用 UNC 网络路径或设备路径。")
     dest = Path(output_path)
+    if dest.is_symlink():
+        raise CollectorError("安全拦截：导出目标不能是符号链接。")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     ordered = sorted(records, key=lambda r: (r.pulled_at, r.seq_in_batch, r.id))
@@ -109,8 +118,12 @@ def import_ssgf_json(
     max_records: int = MAX_IMPORT_RECORDS,
 ) -> CollectedPayload:
     """从 SSGF v1 JSON 文件解析并校验为统一 CollectedPayload（带文件大小与条目上限防护）。"""
+    if is_unc_or_device_path(file_path):
+        raise CollectorError("安全拦截：导入路径禁止使用 UNC 网络路径或设备路径。")
     src = Path(file_path)
-    if not src.exists():
+    if src.is_symlink():
+        raise CollectorError("安全拦截：禁止导入符号链接文件。")
+    if not src.is_file():
         raise CollectorError(f"导入文件不存在: {src}")
     file_size = src.stat().st_size
     if file_size > max_file_bytes:
@@ -163,7 +176,11 @@ def export_csv(
     output_path: Path | str,
 ) -> Path:
     """导出为 Excel 双击无乱码的 UTF-8-BOM CSV（附带每个五星的出金间隔抽数）。"""
+    if is_unc_or_device_path(output_path):
+        raise CollectorError("安全拦截：导出路径禁止使用 UNC 网络路径或设备路径。")
     dest = Path(output_path)
+    if dest.is_symlink():
+        raise CollectorError("安全拦截：导出目标不能是符号链接。")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     stats = StatsEngine(config).analyze_account(records)
@@ -249,8 +266,12 @@ def import_csv(
     max_records: int = MAX_IMPORT_RECORDS,
 ) -> CollectedPayload:
     """从标准导出 CSV 或精简手填 CSV 导入抽卡记录（带体积与行数上限防护）。"""
+    if is_unc_or_device_path(file_path):
+        raise CollectorError("安全拦截：导入路径禁止使用 UNC 网络路径或设备路径。")
     src = Path(file_path)
-    if not src.exists():
+    if src.is_symlink():
+        raise CollectorError("安全拦截：禁止导入符号链接文件。")
+    if not src.is_file():
         raise CollectorError(f"导入文件不存在: {src}")
     file_size = src.stat().st_size
     if file_size > max_file_bytes:

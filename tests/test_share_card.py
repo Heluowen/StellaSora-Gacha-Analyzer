@@ -138,7 +138,7 @@ def test_render_share_card_truncates_many_five_stars_gracefully(tmp_path: Path) 
                         item_name=name,
                         rarity=rarity,
                     ),
-                    source=RecordSource.HTTP_CACHE,
+                    source=RecordSource.OCR,
                     created_at=ts,
                 )
             )

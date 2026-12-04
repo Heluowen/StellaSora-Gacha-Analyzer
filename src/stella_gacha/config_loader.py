@@ -10,7 +10,6 @@ from typing import Any
 from pydantic import BaseModel
 
 from stella_gacha.models.schema import (
-    ApiProfileConfig,
     BannerConfig,
     BannersConfig,
     ItemConfig,
@@ -24,8 +23,8 @@ CONFIG_FILENAMES: dict[str, str] = {
     "rules": "rules.json",
     "banners": "banners.json",
     "items": "items.json",
-    "api_profile": "api_profile.json",
 }
+MAX_CONFIG_FILE_BYTES = 16 * 1024 * 1024  # 16 MB 配置文件体积上限（防损坏/超大 JSON DoS）
 
 
 def deep_merge_dict(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -49,12 +48,10 @@ class ConfigBundle:
         rules: RulesConfig,
         banners: BannersConfig,
         items: ItemsConfig,
-        api_profile: ApiProfileConfig,
     ) -> None:
         self.rules = rules
         self.banners = banners
         self.items = items
-        self.api_profile = api_profile
 
         self._item_by_id: dict[str, ItemConfig] = {}
         self._item_by_name_lower: dict[str, ItemConfig] = {}
@@ -164,7 +161,12 @@ class ConfigLoader:
         self.paths = paths or get_app_paths()
 
     @staticmethod
-    def _read_json(path: Path) -> dict[str, Any]:
+    def _read_json(path: Path, *, max_bytes: int = MAX_CONFIG_FILE_BYTES) -> dict[str, Any]:
+        if path.is_symlink():
+            raise ValueError(f"安全拦截：禁止加载符号链接配置文件: {path}")
+        size = path.stat().st_size
+        if size > max_bytes:
+            raise ValueError(f"配置文件体积超过安全上限（{max_bytes // (1024 * 1024)} MB）: {path}")
         with path.open("r", encoding="utf-8") as fp:
             data = json.load(fp)
         if not isinstance(data, dict):
@@ -189,12 +191,10 @@ class ConfigLoader:
         rules = RulesConfig.model_validate(self._load_merged_raw("rules"))
         banners = BannersConfig.model_validate(self._load_merged_raw("banners"))
         items = ItemsConfig.model_validate(self._load_merged_raw("items"))
-        api_profile = ApiProfileConfig.model_validate(self._load_merged_raw("api_profile"))
         return ConfigBundle(
             rules=rules,
             banners=banners,
             items=items,
-            api_profile=api_profile,
         )
 
     def load_override_raw(self, key: str) -> dict[str, Any]:
@@ -219,7 +219,6 @@ class ConfigLoader:
             "rules": RulesConfig,
             "banners": BannersConfig,
             "items": ItemsConfig,
-            "api_profile": ApiProfileConfig,
         }
         validators[key].model_validate(merged)
 

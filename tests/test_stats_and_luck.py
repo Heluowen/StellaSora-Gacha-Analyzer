@@ -54,7 +54,7 @@ def _make_record(
             item_name=item_name,
             rarity=rarity,
         ),
-        source=RecordSource.HTTP_CACHE,
+        source=RecordSource.OCR,
         created_at=pulled_at,
     )
 

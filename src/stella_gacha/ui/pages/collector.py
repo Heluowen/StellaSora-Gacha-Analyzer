@@ -1,57 +1,62 @@
-"""抽卡采集中心页面：一键读缓存同步、手动粘贴 URL 拉取、SSGF/CSV 导入导出与实时日志。"""
+"""抽卡视觉采集页面：纯离线画面 OCR 采集（手动监听 / 自动翻页 / 单页 / 截图拖入）。"""
 
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Sequence
 from datetime import datetime
 from html import escape as html_escape
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     CardWidget,
+    ComboBox,
     FluentIcon,
     IndeterminateProgressBar,
     InfoBar,
     InfoBarPosition,
-    LineEdit,
-    PasswordLineEdit,
     PlainTextEdit,
     PrimaryPushButton,
     PushButton,
     ScrollArea,
+    SpinBox,
     SubtitleLabel,
     SwitchButton,
     TitleLabel,
 )
 
 from stella_gacha.collectors.base import CollectedPayload, SyncProgress
-from stella_gacha.collectors.cache_extractor import CacheUrlExtractor
-from stella_gacha.collectors.file_io import (
-    export_csv,
-    export_ssgf_json,
+from stella_gacha.collectors.ocr_collector import ExistingRecordBrief, mask_uid_for_log
+from stella_gacha.collectors.window_capture import (
+    Win32WindowController,
+    is_current_process_elevated,
+    relaunch_as_administrator,
 )
-from stella_gacha.models.schema import PoolType
-from stella_gacha.paths import sanitize_filename_token
+from stella_gacha.models.schema import PoolType, RecordFilter
 from stella_gacha.ui.state import AppState
-from stella_gacha.ui.widgets.starlight_art import StepGuideBanner
-from stella_gacha.ui.workers import FileImportWorker, HttpSyncWorker
+from stella_gacha.ui.workers import OcrSyncWorker
+
+SUPPORTED_SCREENSHOT_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+)
 
 
 class CollectorInterface(ScrollArea):
-    """缓存明文提取、手动 URL 拉取与文件导入导出中心。"""
+    """纯离线视觉 OCR 抽卡采集中心。"""
 
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.state = state
-        self._worker: HttpSyncWorker | None = None
-        self._import_worker: FileImportWorker | None = None
+        self._ocr_worker: OcrSyncWorker | None = None
         self.setObjectName("collector_interface")
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setAcceptDrops(True)
         self.enableTransparentBackground()
 
         container = QWidget(self)
@@ -59,133 +64,123 @@ class CollectorInterface(ScrollArea):
         self.setWidget(container)
 
         root = QVBoxLayout(container)
-        root.setContentsMargins(32, 24, 32, 28)
-        root.setSpacing(18)
+        root.setContentsMargins(28, 22, 28, 24)
+        root.setSpacing(16)
 
-        root.addWidget(TitleLabel("抽卡记录采集中心", container))
-        root.addWidget(StepGuideBanner(container))
+        root.addWidget(TitleLabel("视觉采集", container))
 
-        # 卡片 1：缓存一键同步
-        cache_card = CardWidget(container)
-        c_layout = QVBoxLayout(cache_card)
-        c_layout.setContentsMargins(22, 18, 22, 18)
-        c_layout.setSpacing(12)
+        # 卡片 1：离线 OCR 采集
+        ocr_card = CardWidget(container)
+        o_layout = QVBoxLayout(ocr_card)
+        o_layout.setContentsMargins(20, 16, 20, 16)
+        o_layout.setSpacing(12)
 
-        c_head = QHBoxLayout()
-        c_head.addWidget(SubtitleLabel("方式一：一键扫描游戏缓存并同步", cache_card))
-        c_head.addStretch(1)
-        c_head.addWidget(BodyLabel("增量早停模式", cache_card))
-        self.incremental_switch = SwitchButton(cache_card)
-        self.incremental_switch.setChecked(True)
-        c_head.addWidget(self.incremental_switch)
-        c_layout.addLayout(c_head)
+        o_head = QHBoxLayout()
+        o_head.addWidget(SubtitleLabel("画面识别", ocr_card))
+        o_head.addStretch(1)
+        o_head.addWidget(BodyLabel("增量早停", ocr_card))
+        self.ocr_incremental_switch = SwitchButton(ocr_card)
+        self.ocr_incremental_switch.setChecked(True)
+        o_head.addWidget(self.ocr_incremental_switch)
+        o_layout.addLayout(o_head)
 
-        dir_row = QHBoxLayout()
-        self.game_dir_edit = LineEdit(cache_card)
-        self.game_dir_edit.setPlaceholderText("可选：手动指定《星塔旅人》安装目录（留空则自动从游戏日志探测）")
-        saved_dir = self.state.get_saved_game_dir()
-        if saved_dir is not None:
-            self.game_dir_edit.setText(str(saved_dir))
-        dir_row.addWidget(self.game_dir_edit, stretch=1)
+        o_cfg = QHBoxLayout()
+        o_cfg.setSpacing(10)
+        o_cfg.addWidget(BodyLabel("卡池", ocr_card))
+        self.ocr_pool_combo = ComboBox(ocr_card)
+        self.ocr_pool_combo.addItem("自动识别", userData=None)
+        for pt in PoolType:
+            self.ocr_pool_combo.addItem(
+                state.config.rules.pools[pt].display_name, userData=pt
+            )
+        o_cfg.addWidget(self.ocr_pool_combo)
 
-        self.browse_dir_btn = PushButton(FluentIcon.FOLDER, "选择目录", cache_card)
-        self.browse_dir_btn.clicked.connect(self._on_browse_game_dir)
-        dir_row.addWidget(self.browse_dir_btn)
+        o_cfg.addWidget(BodyLabel("间隔", ocr_card))
+        self.ocr_speed_combo = ComboBox(ocr_card)
+        self.ocr_speed_combo.addItem("0.20s", userData=0.20)
+        self.ocr_speed_combo.addItem("0.28s", userData=0.28)
+        self.ocr_speed_combo.addItem("0.48s", userData=0.48)
+        self.ocr_speed_combo.addItem("0.80s", userData=0.80)
+        self.ocr_speed_combo.setCurrentIndex(1)
+        o_cfg.addWidget(self.ocr_speed_combo)
 
-        self.probe_btn = PushButton(FluentIcon.SEARCH, "探测缓存状态", cache_card)
-        self.probe_btn.clicked.connect(self._on_probe_cache)
-        dir_row.addWidget(self.probe_btn)
-        c_layout.addLayout(dir_row)
+        o_cfg.addWidget(BodyLabel("上限", ocr_card))
+        self.ocr_max_pages_spin = SpinBox(ocr_card)
+        self.ocr_max_pages_spin.setRange(1, 2000)
+        self.ocr_max_pages_spin.setValue(250)
+        self.ocr_max_pages_spin.setMinimumWidth(110)
+        o_cfg.addWidget(self.ocr_max_pages_spin)
 
-        self.cache_status_lbl = CaptionLabel(
-            "提示：请先启动游戏并打开一次「招募记录」页面以刷新本地缓存。",
-            cache_card,
-        )
-        self.cache_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
-        c_layout.addWidget(self.cache_status_lbl)
+        self.detect_game_btn = PushButton(FluentIcon.SEARCH, "探测窗口", ocr_card)
+        self.detect_game_btn.clicked.connect(self._on_detect_game_window)
+        o_cfg.addWidget(self.detect_game_btn)
 
-        btn_row = QHBoxLayout()
-        self.sync_cache_btn = PrimaryPushButton(FluentIcon.SYNC, "一键读取缓存并同步", cache_card)
-        self.sync_cache_btn.clicked.connect(self._on_start_cache_sync)
-        btn_row.addWidget(self.sync_cache_btn)
+        self.relaunch_admin_btn = PushButton(FluentIcon.CERTIFICATE, "管理员重启", ocr_card)
+        self.relaunch_admin_btn.setToolTip("提权后可启用全自动翻页")
+        self.relaunch_admin_btn.clicked.connect(self._on_relaunch_admin)
+        self.admin_badge_lbl = CaptionLabel("✓ 管理员", ocr_card)
+        self.admin_badge_lbl.setStyleSheet("color: #34D399; font-weight: 600;")
+        is_admin = is_current_process_elevated()
+        self.relaunch_admin_btn.setVisible(not is_admin)
+        self.admin_badge_lbl.setVisible(is_admin)
+        o_cfg.addWidget(self.relaunch_admin_btn)
+        o_cfg.addWidget(self.admin_badge_lbl)
+        o_cfg.addStretch(1)
+        o_layout.addLayout(o_cfg)
 
-        self.cancel_btn = PushButton(FluentIcon.CLOSE, "取消同步", cache_card)
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.clicked.connect(self._on_cancel_sync)
-        btn_row.addWidget(self.cancel_btn)
-        btn_row.addStretch(1)
-        c_layout.addLayout(btn_row)
-        root.addWidget(cache_card)
+        o_btns = QHBoxLayout()
+        o_btns.setSpacing(10)
+        self.ocr_watch_btn = PrimaryPushButton(FluentIcon.SYNC, "手动翻页监听", ocr_card)
+        self.ocr_watch_btn.setToolTip("免管理员：在游戏内手动翻页自动抓拍，Esc 或点完成入库")
+        self.ocr_watch_btn.clicked.connect(self._on_start_ocr_watch)
+        o_btns.addWidget(self.ocr_watch_btn)
 
-        # 卡片 2：手动粘贴链接拉取
-        url_card = CardWidget(container)
-        u_layout = QVBoxLayout(url_card)
-        u_layout.setContentsMargins(22, 18, 22, 18)
-        u_layout.setSpacing(10)
-        u_layout.addWidget(SubtitleLabel("方式二：手动粘贴抽卡记录链接（URL）", url_card))
+        self.ocr_auto_btn = PushButton(FluentIcon.CAMERA, "自动翻页", ocr_card)
+        self.ocr_auto_btn.setToolTip("自动点击下一页连续识别，Esc 或移鼠可随时中止")
+        self.ocr_auto_btn.clicked.connect(self._on_start_ocr_auto)
+        o_btns.addWidget(self.ocr_auto_btn)
 
-        url_row = QHBoxLayout()
-        self.url_input = PasswordLineEdit(url_card)
-        self.url_input.setPlaceholderText(
-            "粘贴含 authkey / token 的完整招募历史链接（自动脱敏保护）"
-        )
-        url_row.addWidget(self.url_input, stretch=1)
+        self.ocr_single_btn = PushButton(FluentIcon.PHOTO, "单页识别", ocr_card)
+        self.ocr_single_btn.clicked.connect(self._on_start_ocr_single)
+        o_btns.addWidget(self.ocr_single_btn)
 
-        self.sync_url_btn = PrimaryPushButton(FluentIcon.GLOBE, "立即拉取", url_card)
-        self.sync_url_btn.clicked.connect(self._on_start_url_sync)
-        url_row.addWidget(self.sync_url_btn)
-        u_layout.addLayout(url_row)
-        root.addWidget(url_card)
+        self.ocr_files_btn = PushButton(FluentIcon.FOLDER_ADD, "导入截图", ocr_card)
+        self.ocr_files_btn.clicked.connect(self._on_pick_ocr_screenshots)
+        o_btns.addWidget(self.ocr_files_btn)
 
-        # 卡片 3：本地文件导入与导出
-        io_card = CardWidget(container)
-        io_layout = QVBoxLayout(io_card)
-        io_layout.setContentsMargins(22, 18, 22, 18)
-        io_layout.setSpacing(12)
-        io_layout.addWidget(
-            SubtitleLabel("方式三：本地档案导入与导出（SSGF JSON / Excel CSV）", io_card)
-        )
+        self.ocr_finish_btn = PushButton(FluentIcon.ACCEPT, "完成入库", ocr_card)
+        self.ocr_finish_btn.setEnabled(False)
+        self.ocr_finish_btn.clicked.connect(self._on_finish_ocr_watch)
+        o_btns.addWidget(self.ocr_finish_btn)
 
-        io_btns = QHBoxLayout()
-        io_btns.setSpacing(12)
-        self.import_ssgf_btn = PushButton(FluentIcon.FOLDER_ADD, "导入 SSGF JSON", io_card)
-        self.import_ssgf_btn.clicked.connect(self._on_import_ssgf)
-        io_btns.addWidget(self.import_ssgf_btn)
+        self.ocr_cancel_btn = PushButton(FluentIcon.CLOSE, "取消", ocr_card)
+        self.ocr_cancel_btn.setEnabled(False)
+        self.ocr_cancel_btn.clicked.connect(self._on_cancel_ocr)
+        o_btns.addWidget(self.ocr_cancel_btn)
+        o_btns.addStretch(1)
+        o_layout.addLayout(o_btns)
 
-        self.import_csv_btn = PushButton(FluentIcon.DOCUMENT, "导入 CSV", io_card)
-        self.import_csv_btn.clicked.connect(self._on_import_csv)
-        io_btns.addWidget(self.import_csv_btn)
+        self.ocr_status_lbl = CaptionLabel("就绪 · 支持直接拖入游戏截图", ocr_card)
+        self.ocr_status_lbl.setWordWrap(True)
+        self.ocr_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        o_layout.addWidget(self.ocr_status_lbl)
+        root.addWidget(ocr_card)
 
-        self.export_ssgf_btn = PushButton(FluentIcon.SAVE, "导出 SSGF JSON", io_card)
-        self.export_ssgf_btn.clicked.connect(self._on_export_ssgf)
-        io_btns.addWidget(self.export_ssgf_btn)
-
-        self.export_csv_btn = PushButton(FluentIcon.SHARE, "导出 Excel CSV", io_card)
-        self.export_csv_btn.clicked.connect(self._on_export_csv)
-        io_btns.addWidget(self.export_csv_btn)
-
-        self.import_sample_btn = PushButton(FluentIcon.PLAY, "一键导入示例档案", io_card)
-        self.import_sample_btn.clicked.connect(self._on_import_sample)
-        io_btns.addWidget(self.import_sample_btn)
-        io_btns.addStretch(1)
-        io_layout.addLayout(io_btns)
-        root.addWidget(io_card)
-
-        # 卡片 4：实时进度与脱敏日志区
+        # 卡片 2：实时采集日志
         log_card = CardWidget(container)
         l_layout = QVBoxLayout(log_card)
-        l_layout.setContentsMargins(22, 16, 22, 16)
+        l_layout.setContentsMargins(20, 14, 20, 16)
         l_layout.setSpacing(10)
 
         self.log_view = PlainTextEdit(log_card)
         self.log_view.setReadOnly(True)
-        self.log_view.setMinimumHeight(170)
-        self.log_view.setPlaceholderText("同步过程、分页拉取状态与去重统计将实时显示在此处…")
+        self.log_view.setMinimumHeight(260)
+        self.log_view.setPlaceholderText("等待采集…")
 
         l_head = QHBoxLayout()
-        l_head.addWidget(SubtitleLabel("实时同步日志", log_card))
+        l_head.addWidget(SubtitleLabel("日志", log_card))
         l_head.addStretch(1)
-        clear_btn = PushButton("清空日志", log_card)
+        clear_btn = PushButton("清空", log_card)
         clear_btn.clicked.connect(self.log_view.clear)
         l_head.addWidget(clear_btn)
         l_layout.addLayout(l_head)
@@ -195,25 +190,74 @@ class CollectorInterface(ScrollArea):
         self.progress_bar.setVisible(False)
         l_layout.addWidget(self.progress_bar)
         l_layout.addWidget(self.log_view)
-        root.addWidget(log_card)
-        root.addStretch(1)
+        root.addWidget(log_card, stretch=1)
+
+    # -------------------------------------------------------------------------
+    # 拖放游戏截图支持
+    # -------------------------------------------------------------------------
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        mime = event.mimeData()
+        if mime is not None and mime.hasUrls():
+            for url in mime.urls():
+                if url.isLocalFile():
+                    path = Path(url.toLocalFile())
+                    if (
+                        not path.is_symlink()
+                        and path.is_file()
+                        and path.suffix.lower() in SUPPORTED_SCREENSHOT_EXTENSIONS
+                    ):
+                        event.acceptProposedAction()
+                        return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            event.ignore()
+            return
+        img_files: list[Path] = []
+        for url in mime.urls():
+            if url.isLocalFile():
+                path = Path(url.toLocalFile())
+                if (
+                    not path.is_symlink()
+                    and path.is_file()
+                    and path.suffix.lower() in SUPPORTED_SCREENSHOT_EXTENSIONS
+                ):
+                    img_files.append(path)
+        if img_files:
+            event.acceptProposedAction()
+            self._start_ocr_worker(mode="ocr_files", image_paths=img_files)
+            return
+        event.ignore()
+
+    # -------------------------------------------------------------------------
+    # 线程生命周期与状态切换
+    # -------------------------------------------------------------------------
 
     def _append_log(self, msg: str) -> None:
         now = datetime.now().strftime("%H:%M:%S")
         self.log_view.appendPlainText(f"[{now}] {msg}")
 
-    def _is_any_worker_running(self) -> bool:
-        return (self._worker is not None and self._worker.isRunning()) or (
-            self._import_worker is not None and self._import_worker.isRunning()
-        )
+    def _is_worker_running(self) -> bool:
+        return self._ocr_worker is not None and self._ocr_worker.isRunning()
 
-    def _set_busy(self, busy: bool, *, cancellable: bool = False) -> None:
-        self.sync_cache_btn.setEnabled(not busy)
-        self.sync_url_btn.setEnabled(not busy)
-        self.import_ssgf_btn.setEnabled(not busy)
-        self.import_csv_btn.setEnabled(not busy)
-        self.import_sample_btn.setEnabled(not busy)
-        self.cancel_btn.setEnabled(busy and cancellable)
+    def _set_busy(
+        self,
+        busy: bool,
+        *,
+        cancellable: bool = False,
+        finishable: bool = False,
+    ) -> None:
+        self.ocr_auto_btn.setEnabled(not busy)
+        self.ocr_watch_btn.setEnabled(not busy)
+        self.ocr_single_btn.setEnabled(not busy)
+        self.ocr_files_btn.setEnabled(not busy)
+        self.detect_game_btn.setEnabled(not busy)
+        self.relaunch_admin_btn.setEnabled(not busy)
+        self.ocr_cancel_btn.setEnabled(busy and cancellable)
+        self.ocr_finish_btn.setEnabled(busy and finishable)
         self.progress_bar.setVisible(busy)
         if busy:
             self.progress_bar.start()
@@ -221,195 +265,216 @@ class CollectorInterface(ScrollArea):
             self.progress_bar.stop()
 
     def shutdown_workers(self, timeout_ms: int = 3000) -> None:
-        """在主窗口关闭前安全取消并等待所有后台工作线程退出，防止崩溃或访问已关库。"""
-        if self._worker is not None:
+        """关闭主窗口前安全终止后台 OCR 线程。"""
+        if self._ocr_worker is not None:
             with contextlib.suppress(RuntimeError):
-                self._worker.progress_signal.disconnect(self._on_worker_progress)
-                self._worker.finished_signal.disconnect(self._on_worker_finished)
-                self._worker.error_signal.disconnect(self._on_worker_error)
-            if self._worker.isRunning():
-                self._worker.cancel()
-                self._worker.wait(timeout_ms)
-            self._worker = None
-        if self._import_worker is not None:
-            with contextlib.suppress(RuntimeError):
-                self._import_worker.finished_signal.disconnect(self._on_file_import_finished)
-                self._import_worker.error_signal.disconnect(self._on_file_import_error)
-            if self._import_worker.isRunning():
-                self._import_worker.requestInterruption()
-                self._import_worker.wait(timeout_ms)
-            self._import_worker = None
+                self._ocr_worker.progress_signal.disconnect(self._on_ocr_progress)
+                self._ocr_worker.finished_signal.disconnect(self._on_ocr_finished)
+                self._ocr_worker.error_signal.disconnect(self._on_ocr_error)
+            if self._ocr_worker.isRunning():
+                self._ocr_worker.cancel()
+                self._ocr_worker.wait(timeout_ms)
+            self._ocr_worker = None
 
-    def _on_browse_game_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "选择《星塔旅人》游戏安装目录")
-        if folder:
-            self.game_dir_edit.setText(folder)
-            self.state.set_saved_game_dir(Path(folder))
-            self._on_probe_cache()
+    # -------------------------------------------------------------------------
+    # 离线视觉 OCR 采集操作
+    # -------------------------------------------------------------------------
 
-    def _on_probe_cache(self) -> None:
-        raw_dir = self.game_dir_edit.text().strip()
-        custom_dir = Path(raw_dir) if raw_dir else None
-        if custom_dir is not None:
-            self.state.set_saved_game_dir(custom_dir)
+    def _selected_ocr_override_pool(self) -> PoolType | None:
+        data = self.ocr_pool_combo.currentData()
+        return data if isinstance(data, PoolType) else None
 
-        extractor = CacheUrlExtractor(self.state.config.api_profile)
-        files = extractor.discover_cache_files(custom_game_dir=custom_dir)
-        if files:
-            self.cache_status_lbl.setText(
-                f"已探测到 {len(files)} 个候选缓存文件，最新：{files[0]}"
-            )
-            self._append_log(f"缓存探测命中 {len(files)} 个文件（最新：{files[0]}）")
-        else:
-            self.cache_status_lbl.setText(
-                "暂未探测到缓存文件：请先打开游戏并进入「招募记录」页，或手动指定目录。"
-            )
-            self._append_log("未在配置路径中探测到缓存文件。")
+    def _selected_ocr_settle_sec(self) -> float:
+        data = self.ocr_speed_combo.currentData()
+        return float(data) if isinstance(data, (int, float)) else 0.28
 
-    def _build_existing_maps(self) -> tuple[dict[PoolType, set[str]], dict[PoolType, set[str]]]:
-        acc_id = self.state.current_account.id
-        remote_map = {
-            pt: self.state.db.get_existing_remote_ids(acc_id, pool_type=pt) for pt in PoolType
-        }
-        hash_map = {
-            pt: self.state.db.get_existing_hashes(acc_id, pool_type=pt) for pt in PoolType
-        }
-        return remote_map, hash_map
-
-    def _start_worker(self, mode: str, manual_url: str = "") -> None:
-        if self._is_any_worker_running():
-            return
-        raw_dir = self.game_dir_edit.text().strip()
-        custom_dir = Path(raw_dir) if raw_dir else None
-        if custom_dir is not None:
-            self.state.set_saved_game_dir(custom_dir)
-
-        incremental = self.incremental_switch.isChecked()
-        remote_map, hash_map = self._build_existing_maps()
+    def _build_recent_records_snapshot(
+        self,
+        *,
+        limit_per_pool: int = 50,
+    ) -> tuple[
+        dict[PoolType, list[ExistingRecordBrief]],
+        dict[str, dict[PoolType, list[ExistingRecordBrief]]],
+    ]:
+        """在主线程构建各账号各卡池最近记录摘要，供 OCR 增量早停线程安全比对。"""
+        by_uid: dict[str, dict[PoolType, list[ExistingRecordBrief]]] = {}
         current_acc = self.state.current_account
+        current_map: dict[PoolType, list[ExistingRecordBrief]] = {}
 
-        worker = HttpSyncWorker(
-            config=self.state.config,
-            mode=mode,
-            manual_url=manual_url,
-            custom_game_dir=custom_dir,
-            incremental=incremental,
-            existing_remote_ids=remote_map,
-            existing_hashes=hash_map,
-            account_id_for_hash=current_acc.id,
-            expected_uid=current_acc.uid,
-        )
-        worker.progress_signal.connect(self._on_worker_progress)
-        worker.finished_signal.connect(self._on_worker_finished)
-        worker.error_signal.connect(self._on_worker_error)
-        worker.finished.connect(worker.deleteLater)
-        self._worker = worker
-        self._set_busy(True, cancellable=True)
-        worker.start()
+        for acc in self.state.list_accounts():
+            pool_map: dict[PoolType, list[ExistingRecordBrief]] = {}
+            for pt in PoolType:
+                recs = self.state.db.list_records(
+                    RecordFilter(account_id=acc.id, pool_type=pt, limit=limit_per_pool),
+                    ascending=False,
+                )
+                if recs:
+                    pool_map[pt] = [
+                        (r.pulled_at, r.item_name, r.rarity, r.seq_in_batch) for r in recs
+                    ]
+            by_uid[acc.uid] = pool_map
+            if acc.id == current_acc.id:
+                current_map = pool_map
+        return current_map, by_uid
 
-    def _on_start_cache_sync(self) -> None:
-        self._append_log("开始执行一键缓存明文提取与 HTTP 同步…")
-        self._start_worker(mode="cache")
+    def _on_detect_game_window(self) -> None:
+        try:
+            win = Win32WindowController().find_window()
+        except Exception as exc:
+            self.ocr_status_lbl.setText(f"探测失败：{exc}")
+            self._append_log(f"窗口探测失败：{exc}")
+            return
 
-    def _on_start_url_sync(self) -> None:
-        raw_url = self.url_input.text().strip()
-        if not raw_url:
-            InfoBar.warning(
-                title="请先粘贴链接",
-                content="输入框不能为空，请粘贴有效的招募记录 URL。",
+        if win is None:
+            msg = "未检测到游戏窗口（xtlr.exe）"
+            self.ocr_status_lbl.setText(msg)
+            self._append_log(msg)
+            return
+
+        size_hint = f"{win.width}×{win.height}" if win.width > 0 else "已最小化"
+        if win.is_elevated and not is_current_process_elevated():
+            msg = (
+                f"已定位 {win.process_name} ({size_hint} · 管理员)："
+                "请点「管理员重启」或用「手动翻页监听」"
+            )
+        else:
+            msg = f"已定位 {win.process_name} ({size_hint})，就绪"
+        self.ocr_status_lbl.setText(msg)
+        self._append_log(msg)
+
+    def _on_relaunch_admin(self) -> None:
+        if self._is_worker_running():
+            return
+        if relaunch_as_administrator():
+            self._append_log("正在以管理员权限重启…")
+            top_win = self.window()
+            if top_win is not None:
+                top_win.close()
+        else:
+            self._append_log("已取消管理员重启")
+            InfoBar.info(
+                title="已取消重启",
+                content="可直接使用「手动翻页监听」",
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
                 duration=3000,
                 parent=self.window(),
             )
+
+    def _start_ocr_worker(
+        self,
+        *,
+        mode: str,
+        image_paths: Sequence[Path] = (),
+    ) -> None:
+        if self._is_worker_running():
             return
-        # 立即清空输入框，避免含 authkey 的明文凭据长期滞留于内存控件
-        self.url_input.clear()
-        self._append_log("开始通过手动粘贴的脱敏链接执行 HTTP 分页拉取…")
-        self._start_worker(mode="manual_url", manual_url=raw_url)
+        current_map, by_uid = self._build_recent_records_snapshot()
+        override_pool = self._selected_ocr_override_pool()
+        fallback_pool = override_pool or PoolType.LIMITED_TREKKER
 
-    def _on_cancel_sync(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.cancel()
-            self.cancel_btn.setEnabled(False)
-            self._append_log("已请求取消当前同步任务…")
+        worker = OcrSyncWorker(
+            config=self.state.config,
+            mode=mode,
+            override_pool_type=override_pool,
+            fallback_pool_type=fallback_pool,
+            incremental=self.ocr_incremental_switch.isChecked(),
+            existing_recent_records=current_map,
+            existing_recent_by_uid=by_uid,
+            max_pages=int(self.ocr_max_pages_spin.value()),
+            click_settle_sec=self._selected_ocr_settle_sec(),
+            image_paths=image_paths,
+            default_region=self.state.current_account.region,
+        )
+        worker.progress_signal.connect(self._on_ocr_progress)
+        worker.finished_signal.connect(self._on_ocr_finished)
+        worker.error_signal.connect(self._on_ocr_error)
+        worker.finished.connect(worker.deleteLater)
+        self._ocr_worker = worker
+        self._set_busy(
+            True,
+            cancellable=(mode != "ocr_files"),
+            finishable=(mode == "ocr_watch"),
+        )
+        worker.start()
 
-    def _on_worker_progress(self, progress: SyncProgress) -> None:
+    def _on_start_ocr_watch(self) -> None:
+        self._append_log("启动手动翻页监听（翻完按 Esc 或点「完成入库」）")
+        self._start_ocr_worker(mode="ocr_watch")
+
+    def _on_start_ocr_auto(self) -> None:
+        try:
+            ctrl = Win32WindowController()
+            win = ctrl.find_window()
+            if win is not None:
+                if win.is_elevated and not is_current_process_elevated():
+                    msg = (
+                        f"{win.process_name} 以管理员运行，"
+                        "请先点「管理员重启」或用「手动翻页监听」"
+                    )
+                    self.ocr_status_lbl.setText(msg)
+                    self._append_log(msg)
+                    InfoBar.warning(
+                        title="需要管理员权限",
+                        content="请点「管理员重启」，或改用「手动翻页监听」",
+                        isClosable=True,
+                        position=InfoBarPosition.TOP_RIGHT,
+                        duration=4500,
+                        parent=self.window(),
+                    )
+                    return
+                ctrl.activate_window(win.hwnd, settle_sec=0.15)
+        except Exception:
+            pass
+
+        self._append_log("启动自动翻页识别（按 Esc 或移鼠中止）")
+        self._start_ocr_worker(mode="ocr_auto")
+
+    def _on_finish_ocr_watch(self) -> None:
+        if self._ocr_worker is not None and self._ocr_worker.isRunning():
+            self._ocr_worker.request_finish()
+            self.ocr_finish_btn.setEnabled(False)
+            self._append_log("正在完成入库…")
+
+    def _on_start_ocr_single(self) -> None:
+        self._append_log("启动单页识别…")
+        self._start_ocr_worker(mode="ocr_single")
+
+    def _on_pick_ocr_screenshots(self) -> None:
+        file_paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "选择游戏截图",
+            str(self.state.paths.exports_dir),
+            "图片 (*.png *.jpg *.jpeg *.bmp *.webp)",
+        )
+        if file_paths:
+            self._append_log(f"开始识别 {len(file_paths)} 张截图…")
+            self._start_ocr_worker(mode="ocr_files", image_paths=[Path(p) for p in file_paths])
+
+    def _on_cancel_ocr(self) -> None:
+        if self._ocr_worker is not None and self._ocr_worker.isRunning():
+            self._ocr_worker.cancel()
+            self.ocr_cancel_btn.setEnabled(False)
+            self._append_log("正在取消…")
+
+    def _on_ocr_progress(self, progress: SyncProgress) -> None:
         self._append_log(progress.message)
+        self.ocr_status_lbl.setText(progress.message)
 
-    def _on_worker_finished(self, payload: CollectedPayload) -> None:
-        self._worker = None
+    def _on_ocr_finished(self, payload: CollectedPayload) -> None:
+        self._ocr_worker = None
         self._set_busy(False)
+        top_win = self.window()
+        if top_win is not None:
+            top_win.raise_()
+            top_win.activateWindow()
+
         try:
             res = self.state.persist_payload(payload, use_current_account=payload.uid is None)
         except Exception as exc:
             self._append_log(f"入库失败：{exc}")
             InfoBar.error(
-                title="同步入库失败",
-                content=html_escape(str(exc)),
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=5000,
-                parent=self.window(),
-            )
-            return
-        self._append_log(
-            f"入库完成！账号：{res.account.nickname}（UID {res.account.uid}） | "
-            f"拉取 {res.total_fetched} 条，新增 {res.inserted} 条，"
-            f"去重跳过 {res.skipped_duplicates} 条。"
-        )
-        InfoBar.success(
-            title="抽卡记录同步完成",
-            content=f"新增 {res.inserted} 条记录，跳过重复 {res.skipped_duplicates} 条。",
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=4000,
-            parent=self.window(),
-        )
-
-    def _on_worker_error(self, message: str) -> None:
-        self._worker = None
-        self._set_busy(False)
-        self._append_log(f"同步失败：{message}")
-        InfoBar.error(
-            title="同步未完成",
-            content=html_escape(message),
-            isClosable=True,
-            position=InfoBarPosition.TOP_RIGHT,
-            duration=5000,
-            parent=self.window(),
-        )
-
-    def _start_file_import(self, file_path: Path, file_format: str) -> None:
-        if self._is_any_worker_running():
-            return
-        self._append_log(f"正在后台解析文件：{file_path.name}…")
-        worker = FileImportWorker(
-            file_path=file_path,
-            file_format=file_format,
-            config=self.state.config,
-        )
-        worker.finished_signal.connect(self._on_file_import_finished)
-        worker.error_signal.connect(self._on_file_import_error)
-        worker.finished.connect(worker.deleteLater)
-        self._import_worker = worker
-        self._set_busy(True, cancellable=False)
-        worker.start()
-
-    def _on_file_import_finished(
-        self,
-        payload: CollectedPayload,
-        use_current_account: bool,
-        label: str,
-    ) -> None:
-        self._import_worker = None
-        self._set_busy(False)
-        try:
-            res = self.state.persist_payload(payload, use_current_account=use_current_account)
-        except Exception as exc:
-            self._append_log(f"文件入库失败：{exc}")
-            InfoBar.error(
-                title="文件入库失败",
+                title="入库失败",
                 content=html_escape(str(exc)),
                 isClosable=True,
                 position=InfoBarPosition.TOP_RIGHT,
@@ -417,141 +482,48 @@ class CollectorInterface(ScrollArea):
                 parent=self.window(),
             )
             return
-        self._append_log(
-            f"已导入 {label} -> 新增 {res.inserted} 条，跳过 {res.skipped_duplicates} 条。"
+
+        early_tag = " · 增量早停" if res.early_stopped_pools else ""
+        masked_uid = mask_uid_for_log(res.account.uid)
+        summary = (
+            f"完成 · UID {masked_uid} · 识别 {res.total_fetched} · "
+            f"新增 {res.inserted} · 跳过 {res.skipped_duplicates}{early_tag}"
         )
+        self.ocr_status_lbl.setText(summary)
+        self._append_log(summary)
+        if res.total_fetched == 0 and res.early_stopped_pools:
+            InfoBar.info(
+                title="已是最新（增量早停）",
+                content="补扫历史页请先关闭「增量早停」",
+                isClosable=True,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4500,
+                parent=self.window(),
+            )
+            return
         InfoBar.success(
-            title="文件导入成功",
-            content=html_escape(
-                f"{label}：新增 {res.inserted} 条，去重跳过 {res.skipped_duplicates} 条。"
-            ),
+            title="采集完成",
+            content=html_escape(f"新增 {res.inserted} 条 · 跳过 {res.skipped_duplicates} 条"),
             isClosable=True,
             position=InfoBarPosition.TOP_RIGHT,
             duration=3500,
             parent=self.window(),
         )
 
-    def _on_file_import_error(self, message: str) -> None:
-        self._import_worker = None
+    def _on_ocr_error(self, message: str) -> None:
+        self._ocr_worker = None
         self._set_busy(False)
-        self._append_log(f"文件导入失败：{message}")
-        InfoBar.error(
-            title="文件导入失败",
+        top_win = self.window()
+        if top_win is not None:
+            top_win.raise_()
+            top_win.activateWindow()
+        self.ocr_status_lbl.setText(message)
+        self._append_log(f"已停止：{message}")
+        InfoBar.warning(
+            title="识别已停止",
             content=html_escape(message),
             isClosable=True,
             position=InfoBarPosition.TOP_RIGHT,
             duration=4500,
             parent=self.window(),
         )
-
-    def _on_import_ssgf(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "选择 SSGF JSON 档案", str(self.state.paths.exports_dir), "JSON 文件 (*.json)"
-        )
-        if file_path:
-            self._start_file_import(Path(file_path), "ssgf")
-
-    def _on_import_csv(self) -> None:
-        file_path, _ = QFileDialog.getOpenFileName(
-            self, "选择 CSV 抽卡记录文件", str(self.state.paths.exports_dir), "CSV 文件 (*.csv)"
-        )
-        if file_path:
-            self._start_file_import(Path(file_path), "csv")
-
-    def _on_export_ssgf(self) -> None:
-        acc = self.state.current_account
-        safe_uid = sanitize_filename_token(acc.uid)
-        default_name = self.state.paths.exports_dir / f"stella_gacha_{safe_uid}.ssgf.json"
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "导出 SSGF JSON", str(default_name), "JSON 文件 (*.json)"
-        )
-        if not out_path:
-            return
-        try:
-            saved = export_ssgf_json(
-                account=acc,
-                records=self.state.current_records,
-                output_path=out_path,
-            )
-            self._append_log(f"已导出 SSGF JSON 至：{saved}")
-            InfoBar.success(
-                title="导出成功",
-                content=html_escape(f"已保存至 {saved.name}"),
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=3500,
-                parent=self.window(),
-            )
-        except Exception as exc:
-            self._append_log(f"导出 SSGF JSON 失败：{exc}")
-            InfoBar.error(
-                title="导出失败",
-                content=html_escape(str(exc)),
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=4500,
-                parent=self.window(),
-            )
-
-    def _on_export_csv(self) -> None:
-        acc = self.state.current_account
-        safe_uid = sanitize_filename_token(acc.uid)
-        default_name = self.state.paths.exports_dir / f"stella_gacha_{safe_uid}.csv"
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "导出 Excel CSV", str(default_name), "CSV 文件 (*.csv)"
-        )
-        if not out_path:
-            return
-        try:
-            saved = export_csv(
-                records=self.state.current_records,
-                config=self.state.config,
-                output_path=out_path,
-            )
-            self._append_log(f"已导出 Excel UTF-8-BOM CSV 至：{saved}")
-            InfoBar.success(
-                title="CSV 导出成功",
-                content=html_escape(f"已保存至 {saved.name}"),
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=3500,
-                parent=self.window(),
-            )
-        except Exception as exc:
-            self._append_log(f"导出 CSV 失败：{exc}")
-            InfoBar.error(
-                title="CSV 导出失败",
-                content=html_escape(str(exc)),
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=4500,
-                parent=self.window(),
-            )
-
-    def _on_import_sample(self) -> None:
-        if self._is_any_worker_running():
-            return
-        try:
-            res = self.state.import_sample_data()
-            self._append_log(
-                f"已导入内置示例档案（账号 {res.account.nickname}）："
-                f"新增 {res.inserted} 条，跳过 {res.skipped_duplicates} 条。"
-            )
-            InfoBar.success(
-                title="示例档案已就绪",
-                content=f"新增 {res.inserted} 条，快去总览和欧非报告页看看吧！",
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=3500,
-                parent=self.window(),
-            )
-        except Exception as exc:
-            self._append_log(f"导入示例档案失败：{exc}")
-            InfoBar.error(
-                title="导入示例档案失败",
-                content=html_escape(str(exc)),
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=4500,
-                parent=self.window(),
-            )
