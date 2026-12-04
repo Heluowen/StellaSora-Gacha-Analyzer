@@ -103,13 +103,36 @@ def _detect_bundle_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _is_dir_writable(directory: Path) -> bool:
+    """安全探测目标目录（或待建 data 子目录）是否对当前用户可写。"""
+    probe_dir = directory if directory.exists() else directory.parent
+    if not probe_dir.exists() or probe_dir.is_symlink():
+        return False
+    probe_file = probe_dir / f".stella_write_probe_{os.getpid()}"
+    try:
+        probe_file.write_bytes(b"")
+        probe_file.unlink(missing_ok=True)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            probe_file.unlink(missing_ok=True)
+        return False
+
+
 def _detect_default_data_dir(bundle_root: Path) -> Path:
-    """定位默认可写数据目录（支持本地环境变量覆盖，显式拒绝 UNC 网络路径）。"""
+    """定位默认可写数据目录（支持本地环境变量覆盖；冻结态若安装目录只读则回退至 LocalAppData）。"""
     env_override = os.environ.get(DATA_DIR_ENV_VAR)
     if env_override and not is_unc_or_device_path(env_override):
         return Path(env_override).expanduser().resolve()
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "data"
+        exe_dir = Path(sys.executable).resolve().parent
+        portable_data = exe_dir / "data"
+        if _is_dir_writable(portable_data):
+            return portable_data
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data and not is_unc_or_device_path(local_app_data):
+            return Path(local_app_data).resolve() / "StellaSora-Gacha-Analyzer" / "data"
+        return Path.home().resolve() / ".stella_gacha" / "data"
     return bundle_root / "data"
 
 

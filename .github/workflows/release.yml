@@ -40,13 +40,23 @@ jobs:
           pytest -v
           pip-audit -r requirements.lock --progress-spinner off --disable-pip
 
-      - name: Build Windows portable bundle & SHA256SUMS
-        run: python scripts/build_exe.py
+      - name: Ensure Inno Setup 6 is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and
+              -not (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows portable bundle, Setup.exe installer & SHA256SUMS
+        run: python scripts/build_exe.py --require-installer
 
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
+            dist/*-Setup.exe
             dist/*.zip
             dist/SHA256SUMS.txt
 
@@ -55,6 +65,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/*-Setup.exe
             dist/*.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true

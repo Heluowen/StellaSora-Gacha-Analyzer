@@ -36,23 +36,28 @@ py -3.11 -m venv .venv
 # 2. 安装桌面端与离线 OCR 依赖
 pip install -e ".[ui,ocr]"
 
-# 3. 双击根目录 launch.vbs 无黑窗启动，或命令行运行：
+# 3. 双击根目录原生星辉启动器 launch.exe 无黑窗启动，或命令行运行：
 .\.venv\Scripts\python.exe -P -s -m stella_gacha
 ```
+
+> **关于原生启动器 `launch.exe`**：由开源源码 `scripts/launcher/Launcher.cs` 经 Windows 内置 .NET 编译器编译而成（内嵌星辉图标、无黑窗、带 `-P -s` 安全隔离与 UNC 拦截），如需重新编译可执行 `.\.venv\Scripts\python.exe scripts/build_launcher.py`。
 
 > **实机视觉采集提示**：
 > 1. 在游戏中以「窗口化」或「无边框窗口」打开 **招募记录** 界面；
 > 2. 无需管理员权限可直接点 **「手动翻页监听」**，在游戏里连点下一页自动抓拍，翻完按 `Esc` 或点 **「完成入库」**；
 > 3. 若需 **「自动翻页」**（国服 `xtlr.exe` 默认以管理员运行，Windows UIPI 会拦截普通权限点击），请先点 **「管理员重启」** 授权后再开始全自动连扫。
 
-### 方式二：打包 Windows 便携版 EXE
+### 方式二：打包 Windows 安装程序（Setup.exe）与便携包
 
 ```powershell
 pip install -e ".[ui,ocr,build]"
-.\.venv\Scripts\python.exe scripts/build_exe.py
+.\.venv\Scripts\python.exe scripts/build_exe.py --require-installer
 ```
 
-打包产物（便携 `.zip` 与 `SHA256SUMS.txt`）输出至 `dist/` 目录；如需单文件 EXE 可追加 `--onefile`。
+本机需安装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)（`winget install JRSoftware.InnoSetup`），脚本将自动在 `dist/` 目录输出：
+- `StellaSora-Gacha-Analyzer-v1.0.0-Setup.exe`：标准 Windows 图形化安装向导（支持中文界面、开始菜单与桌面快捷方式、干净卸载，免配 Python 环境，内嵌离线 RapidOCR 引擎）；
+- `StellaSora-Gacha-Analyzer-v1.0.0-win64.zip`：解压即用的绿色便携包；
+- `SHA256SUMS.txt`：发布产物 SHA256 校验和清单。
 
 ---
 

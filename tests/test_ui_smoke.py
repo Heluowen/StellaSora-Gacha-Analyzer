@@ -127,17 +127,30 @@ def test_app_wide_ui_scaling_fonts_icons_persistence_and_startup_env(
     window.close()
 
 
-def test_launch_vbs_is_ascii_crlf_and_zero_console() -> None:
-    """校验 Windows 无黑窗启动器 launch.vbs 存在、编码规范且直调 pythonw.exe。"""
-    launcher = Path(__file__).resolve().parents[1] / "launch.vbs"
-    assert launcher.exists()
-    raw = launcher.read_bytes()
-    text = raw.decode("ascii")
-    assert b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b"")
-    assert "pythonw.exe" in text
-    assert "-m stella_gacha" in text
-    assert "cmd.exe" not in text.lower()
-    assert "powershell" not in text.lower()
+def test_native_exe_launcher_and_installer_scripts() -> None:
+    """校验原生 Windows 启动器 launch.exe、开源启动器源码与 Inno Setup 安装脚本完备安全。"""
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "launch.vbs").exists()
+
+    launcher_cs = root / "scripts" / "launcher" / "Launcher.cs"
+    assert launcher_cs.is_file()
+    cs_text = launcher_cs.read_text(encoding="utf-8")
+    assert "pythonw.exe" in cs_text
+    assert "-P -s -m stella_gacha" in cs_text
+    assert "cmd.exe" not in cs_text.lower()
+    assert "powershell.exe" not in cs_text.lower()
+
+    launcher_exe = root / "launch.exe"
+    assert launcher_exe.is_file()
+    assert launcher_exe.read_bytes()[:2] == b"MZ"
+
+    iss_path = root / "scripts" / "installer.iss"
+    assert iss_path.is_file()
+    iss_raw = iss_path.read_bytes()
+    assert iss_raw.startswith(b"\xef\xbb\xbf")
+    iss_text = iss_raw.decode("utf-8-sig")
+    assert "StellaSora-Gacha-Analyzer.exe" in iss_text
+    assert "PrivilegesRequired=lowest" in iss_text
 
 
 def test_app_ico_contains_standard_windows_resolutions() -> None:

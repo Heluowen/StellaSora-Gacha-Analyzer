@@ -1,7 +1,8 @@
-"""Windows 便携发布包一键构建脚本（PyInstaller + 自动生成 SHA256SUMS.txt 校验和）。
+"""Windows 便携包与标准安装程序 Setup.exe 一键构建脚本（PyInstaller + Inno Setup 6 + SHA256SUMS）。
 
 用法：
     .\.venv\Scripts\python.exe scripts/build_exe.py
+    .\.venv\Scripts\python.exe scripts/build_exe.py --require-installer
     .\.venv\Scripts\python.exe scripts/build_exe.py --onefile
 """
 
@@ -10,7 +11,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import os
 import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -21,6 +24,7 @@ from stella_gacha import __version__
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DIST_DIR = ROOT_DIR / "dist"
 BUILD_DIR = ROOT_DIR / "build"
+INSTALLER_ISS = ROOT_DIR / "scripts" / "installer.iss"
 APP_NAME = "StellaSora-Gacha-Analyzer"
 
 
@@ -33,7 +37,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _generate_app_ico(target_ico: Path) -> Path:
-    """复用内置星辉图标逻辑生成 Windows .ico 资源（无需外部图片资产）。"""
+    """复用内置星辉图标逻辑生成 Windows .ico 资源（兜底）。"""
     from PIL import Image, ImageDraw
 
     size = 256
@@ -73,12 +77,64 @@ def _zip_directory(source_dir: Path, zip_path: Path) -> Path:
     return zip_path
 
 
+def _find_iscc() -> Path | None:
+    """定位本机或 CI 环境中安装的 Inno Setup 6 命令行编译器 ISCC.exe。"""
+    on_path = shutil.which("ISCC") or shutil.which("iscc")
+    if on_path:
+        return Path(on_path)
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(local_app_data) / "Programs" / "Inno Setup 6" / "ISCC.exe" if local_app_data else None,
+        Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+        Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
+    ]
+    for cand in candidates:
+        if cand is not None and cand.is_file():
+            return cand
+    return None
+
+
+def _build_inno_installer() -> Path | None:
+    iscc = _find_iscc()
+    if iscc is None:
+        return None
+    if not INSTALLER_ISS.is_file():
+        raise FileNotFoundError(f"缺少 Inno Setup 脚本：{INSTALLER_ISS}")
+
+    cmd = [
+        str(iscc),
+        f"/DMyAppVersion={__version__}",
+        str(INSTALLER_ISS),
+    ]
+    completed = subprocess.run(cmd, cwd=str(ROOT_DIR), check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"Inno Setup 安装包编译失败 (exit={completed.returncode})")
+
+    expected = DIST_DIR / f"{APP_NAME}-v{__version__}-Setup.exe"
+    if not expected.is_file():
+        raise FileNotFoundError(f"未找到生成的安装程序：{expected}")
+    return expected
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="构建《星塔旅人》抽卡分析仪 Windows 发行包")
+    parser = argparse.ArgumentParser(
+        description="构建《星塔旅人》抽卡分析仪 Windows 发行包与安装程序"
+    )
     parser.add_argument(
         "--onefile",
         action="store_true",
-        help="打包为单文件 EXE（默认 onedir 便携目录，启动更快）",
+        help="打包为单文件 EXE（默认 onedir 便携目录 + Setup.exe 安装程序）",
+    )
+    parser.add_argument(
+        "--skip-installer",
+        action="store_true",
+        help="跳过 Inno Setup 安装程序编译，仅输出独立目录与便携 zip",
+    )
+    parser.add_argument(
+        "--require-installer",
+        action="store_true",
+        help="强制要求生成 Setup.exe（若未检测到 Inno Setup 6 则报错退出）",
     )
     args = parser.parse_args()
 
@@ -120,6 +176,16 @@ def main() -> int:
         "ntsecuritycon",
         "--hidden-import",
         "pywintypes",
+        "--exclude-module",
+        "tkinter",
+        "--exclude-module",
+        "pytest",
+        "--exclude-module",
+        "mypy",
+        "--exclude-module",
+        "ruff",
+        "--exclude-module",
+        "IPython",
         "--distpath",
         str(DIST_DIR),
         "--workpath",
@@ -134,8 +200,18 @@ def main() -> int:
                 "rapidocr_onnxruntime",
                 "--collect-data",
                 "rapidocr_onnxruntime",
-                "--hidden-import",
+                "--collect-binaries",
                 "onnxruntime",
+                "--collect-submodules",
+                "onnxruntime",
+                "--hidden-import",
+                "cv2",
+                "--hidden-import",
+                "pyclipper",
+                "--hidden-import",
+                "shapely",
+                "--hidden-import",
+                "yaml",
             ]
         )
     if args.onefile:
@@ -149,14 +225,23 @@ def main() -> int:
         artifacts.append(exe_file)
     else:
         bundle_dir = DIST_DIR / APP_NAME
-        # 复制 LICENSE 与 README 便于便携包合规分发
         for doc_name in ("LICENSE", "README.md"):
             src_doc = ROOT_DIR / doc_name
             if src_doc.exists():
                 shutil.copy2(src_doc, bundle_dir / doc_name)
+
         zip_path = DIST_DIR / f"{APP_NAME}-v{__version__}-win64.zip"
         _zip_directory(bundle_dir, zip_path)
         artifacts.append(zip_path)
+
+        if not args.skip_installer:
+            setup_exe = _build_inno_installer()
+            if setup_exe is not None:
+                artifacts.append(setup_exe)
+            elif args.require_installer:
+                raise RuntimeError("未检测到 Inno Setup 6 (ISCC.exe)，无法生成安装程序 Setup.exe")
+            else:
+                print("提示：未检测到 Inno Setup 6 (ISCC.exe)，已跳过 Setup.exe 编译。")
 
     sums_path = DIST_DIR / "SHA256SUMS.txt"
     lines = [f"{_sha256_file(item)}  {item.name}" for item in artifacts if item.exists()]
