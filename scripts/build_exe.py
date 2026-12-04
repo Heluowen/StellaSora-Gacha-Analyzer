@@ -11,9 +11,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -117,7 +119,15 @@ def _build_inno_installer() -> Path | None:
     return expected
 
 
+def _configure_utf8_stdio() -> None:
+    """在英文 Windows CI（cp1252）下强制启用 UTF-8 控制台输出，避免中文日志报错。"""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="构建《星塔旅人》抽卡分析仪 Windows 发行包与安装程序"
     )

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -54,7 +55,15 @@ def build_launcher(output_path: Path = OUTPUT_EXE) -> Path:
     return output_path
 
 
+def _configure_utf8_stdio() -> None:
+    """强制启用 UTF-8 控制台输出，避免英文 Windows 环境下 cp1252 编码异常。"""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> int:
+    _configure_utf8_stdio()
     built = build_launcher()
     size_kb = built.stat().st_size / 1024.0
     print(f"启动器编译完成：{built} ({size_kb:.1f} KB)")
